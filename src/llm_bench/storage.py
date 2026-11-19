@@ -21,7 +21,7 @@ from llm_bench.config import BenchConfig
 from llm_bench.metrics import RequestRecord, RunSummary, RunTrace
 
 _ARTIFACTS = ("manifest.json", "requests.jsonl", "summary.json")
-_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 1
 _PUBLISH_LOCK = RLock()
 _TRACKING_LOGGERS = (
     "mlflow",
@@ -72,7 +72,7 @@ def write_run(config: BenchConfig, trace: RunTrace, summary: RunSummary) -> Path
     else:
         status = "complete" if summary.counts["ok"] else "no_success"
     manifest = {
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSION,
         "run_id": run_dir.name,
         "started_at_utc": trace.started_at_utc.astimezone(UTC).isoformat(),
         "status": status,
@@ -115,7 +115,7 @@ def write_run(config: BenchConfig, trace: RunTrace, summary: RunSummary) -> Path
         _write_json(
             staging / "summary.json",
             {
-                "schema_version": _SCHEMA_VERSION,
+                "schema_version": SCHEMA_VERSION,
                 **asdict(summary),
                 "warmup_residual_load_unknown": summary.warmup_residual_load_unknown,
             },

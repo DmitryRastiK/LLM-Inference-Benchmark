@@ -19,6 +19,7 @@ from llm_bench.client import ChatClient
 from llm_bench.config import BenchConfig, ConfigError, load_config
 from llm_bench.load import run_load
 from llm_bench.metrics import RunTrace, summarize
+from llm_bench.report import ReportError, write_report
 from llm_bench.storage import TrackingError, publish_run, write_run
 
 _LOG = logging.getLogger(__name__)
@@ -185,5 +186,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run":
         return _run(args.config)
+    if args.command == "report":
+        with _cli_logging():
+            try:
+                write_report(args.run_dirs, args.output)
+            except ReportError as error:
+                _event("report_input_error", logging.ERROR, message=str(error))
+                return 2
+            except OSError:
+                _event(
+                    "report_write_failed",
+                    logging.ERROR,
+                    message="Не удалось записать HTML-отчёт",
+                )
+                return 1
+        print(args.output)
+        return 0
 
     parser.exit(1, f"bench {args.command}: this command is not implemented yet.\n")

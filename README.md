@@ -8,6 +8,7 @@ Python CLI для нагрузочного тестирования inference-с
 uv sync --locked
 uv run --locked bench --help
 uv run --locked bench run --help
+uv run --locked bench report --help
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
@@ -55,3 +56,14 @@ uv run --locked pytest -q tests/test_metrics.py tests/test_storage.py tests/test
 ```
 
 [Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)
+
+## HTML-отчёт
+
+Передайте команде один или несколько каталогов `run_dir` из вывода `bench run`.
+
+```sh
+uv run --locked bench report runs/UUID --output report.html
+uv run --locked bench report runs/UUID-1 runs/UUID-2 --output comparison.html
+```
+
+Откройте HTML в браузере. Он содержит таблицы, графики задержки и пропускной способности, условия прогонов и предупреждения о неполных данных. Отчёт читает локальные `manifest.json` и `summary.json` и работает без подключения к MLflow.
