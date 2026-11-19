@@ -3,7 +3,10 @@ name = "llm-inference-benchmark"
 version = "0.1.0"
 description = "Reproducible load testing for OpenAI-compatible inference servers"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "httpx>=0.28,<1",
+    "httpx-sse>=0.4,<0.5",
+]
 
 [project.scripts]
 bench = "llm_bench.cli:main"

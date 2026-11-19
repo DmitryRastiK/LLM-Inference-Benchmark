@@ -18,7 +18,7 @@ uv run --locked pytest -m "not slow" --cov=llm_bench --cov-fail-under=70
 
 ## Конфигурация
 
-Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. Тесты находятся в `tests/`.
+Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. `src/llm_bench/client.py` выполняет отдельные запросы с JSON- или SSE-ответом. Клиент можно проверить командой `uv run --locked pytest -q tests/test_client.py` без inference-сервера.
 
 Минимальный файл для проверки конфигурации — `benchmark.toml`.
 
@@ -33,4 +33,4 @@ prompts_file = "prompts.txt"
 
 `prompts.txt` хранится рядом с TOML в UTF-8. В каждой строке нужен один непустой промпт. `BENCH_BASE_URL`, `BENCH_MODEL` и `MLFLOW_TRACKING_URI` имеют приоритет над TOML. Ключ inference API задаётся через `BENCH_API_KEY`.
 
-`uv run --locked bench run --config benchmark.toml` сначала проверяет конфигурацию. Каркас сообщает кодом 1, что запуск ещё недоступен. Некорректные параметры дают код 2. Выполнение HTTP-запросов, `bench report` и `bench demo` относятся к следующим этапам. [Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)
+`uv run --locked bench run --config benchmark.toml` проверяет конфигурацию. Каркас сообщает кодом 1, что запуск нагрузки ещё недоступен. Некорректные параметры дают код 2. Подключение нагрузки к CLI, `bench report` и `bench demo` относятся к следующим этапам. [Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)
