@@ -1,0 +1,39 @@
+[project]
+name = "llm-inference-benchmark"
+version = "0.1.0"
+description = "Reproducible load testing for OpenAI-compatible inference servers"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.scripts]
+bench = "llm_bench.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15",
+    "pre-commit>=4",
+    "pytest>=8.3",
+    "pytest-cov>=6",
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "llm_bench"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "slow: exercises an inference server with a real model",
+]

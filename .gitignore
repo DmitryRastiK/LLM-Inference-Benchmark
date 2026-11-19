@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.coverage
+dist/
+.env
+.env.*
