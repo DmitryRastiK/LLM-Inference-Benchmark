@@ -18,7 +18,7 @@ uv run --locked pytest -m "not slow" --cov=llm_bench --cov-fail-under=70
 
 ## Конфигурация
 
-Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. `src/llm_bench/client.py` выполняет отдельные запросы с JSON- или SSE-ответом, а `src/llm_bench/load.py` запускает фазы прогрева и измерения. Оба компонента можно проверить без inference-сервера командой `uv run --locked pytest -q tests/test_client.py tests/test_load.py`.
+Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. `src/llm_bench/client.py` выполняет отдельные запросы с JSON- или SSE-ответом, а `src/llm_bench/load.py` запускает фазы прогрева и измерения. `src/llm_bench/metrics.py` рассчитывает сводку из результатов измерения. Формулы можно проверить на фиксированных данных командой `uv run --locked pytest -q tests/test_metrics.py`.
 
 Минимальный файл для проверки конфигурации — `benchmark.toml`.
 

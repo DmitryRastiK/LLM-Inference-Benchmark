@@ -1,14 +1,19 @@
 """Measurements and events recorded by the benchmark."""
 
 from asyncio import CancelledError
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
+from math import ceil
 from typing import Literal
 
 Phase = Literal["warmup", "measurement"]
 PartialReason = Literal["interrupted", "record_limit"]
 DropStatus = Literal["dropped_capacity", "dropped_scheduler"]
 AttemptStatus = Literal["ok", "error", "timeout", "cancelled"]
+RequestStatus = AttemptStatus | DropStatus
 ErrorKind = Literal["http", "transport", "protocol"]
 FinishReason = Literal[
     "stop", "length", "content_filter", "tool_calls", "function_call", "other"
@@ -74,7 +79,7 @@ class RequestRecord:
         return self.outcome if isinstance(self.outcome, Attempt) else None
 
     @property
-    def status(self) -> AttemptStatus | DropStatus:
+    def status(self) -> RequestStatus:
         return (
             self.outcome.status if isinstance(self.outcome, Attempt) else self.outcome
         )
@@ -97,3 +102,195 @@ class RunTrace:
     measurement_started_at: float | None
     records: tuple[RequestRecord, ...]
     partial_reason: PartialReason | None = None
+
+
+@dataclass(frozen=True)
+class Percentiles:
+    n: int
+    p50: float | None = None
+    p95: float | None = None
+    p99: float | None = None
+
+
+@dataclass(frozen=True)
+class TokenMedian:
+    n: int
+    p50: int | None = None
+
+
+@dataclass(frozen=True)
+class PromptCounts:
+    accepted: int
+    successful: int
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    counts: dict[RequestStatus, int]
+    warmup_counts: dict[RequestStatus, int]
+    by_prompt: dict[int, PromptCounts]
+    finish_reasons: dict[FinishReason, int]
+    partial_reason: PartialReason | None
+    measurement_duration_s: float | None
+    drain_s: float | None
+    completed_rps: float | None
+    successful_rps: float | None
+    offered_rps: float | None
+    error_rate: float | None
+    timeout_rate: float | None
+    generated_tokens_per_s: float | None
+    usage_coverage: float | None
+    latency_s: Percentiles
+    ttft_s: Percentiles
+    prompt_tokens: TokenMedian
+    completion_tokens: TokenMedian
+
+    @property
+    def warmup_residual_load_unknown(self) -> bool:
+        return self.warmup_counts["timeout"] > 0
+
+
+def nearest_rank(values: Sequence[float], p: float) -> float | None:
+    """Return the nearest-rank percentile for 0 < p <= 1."""
+    if not 0 < p <= 1:
+        raise ValueError("percentile must be in (0, 1]")
+    return _rank(sorted(values), p)
+
+
+def valid_token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def summarize(trace: RunTrace) -> RunSummary:
+    """Aggregate an immutable trace using only the measurement phase for metrics."""
+    counts = _empty_counts()
+    warmup_counts = _empty_counts()
+    accepted: Counter[int] = Counter()
+    successful: Counter[int] = Counter()
+    finish_reasons: Counter[FinishReason] = Counter()
+    latencies: list[float] = []
+    ttfts: list[float] = []
+    prompt_tokens: list[int] = []
+    completion_tokens: list[int] = []
+    phase_start = trace.measurement_started_at
+    last_end = phase_start
+
+    for record in trace.records:
+        if record.phase == "warmup":
+            warmup_counts[record.status] += 1
+            continue
+
+        counts[record.status] += 1
+        attempt = record.attempt
+        if attempt is None:
+            accepted.setdefault(record.prompt_id, 0)
+            continue
+
+        accepted[record.prompt_id] += 1
+        if last_end is not None and attempt.started_at is not None:
+            last_end = max(last_end, attempt.ended_at)
+        if attempt.finish_reason is not None:
+            finish_reasons[attempt.finish_reason] += 1
+        if attempt.status != "ok":
+            continue
+
+        successful[record.prompt_id] += 1
+        if (latency := attempt.latency_s) is not None:
+            latencies.append(latency)
+        if (ttft := attempt.ttft_s) is not None:
+            ttfts.append(ttft)
+        if attempt.usage is not None:
+            if (
+                prompt_count := valid_token_count(attempt.usage.prompt_tokens)
+            ) is not None:
+                prompt_tokens.append(prompt_count)
+            if (
+                completion_count := valid_token_count(attempt.usage.completion_tokens)
+            ) is not None:
+                completion_tokens.append(completion_count)
+
+    publish = trace.partial_reason is None
+    duration = None
+    if publish:
+        elapsed = (
+            last_end - phase_start
+            if last_end is not None and phase_start is not None
+            else 0.0
+        )
+        duration = max(trace.duration_s, elapsed)
+
+    ok = counts["ok"]
+    errors = counts["error"] + counts["timeout"]
+    completed = ok + errors
+    return RunSummary(
+        counts=counts,
+        warmup_counts=warmup_counts,
+        by_prompt={
+            prompt_id: PromptCounts(count, successful[prompt_id])
+            for prompt_id, count in accepted.items()
+        },
+        finish_reasons=dict(finish_reasons),
+        partial_reason=trace.partial_reason,
+        measurement_duration_s=duration,
+        drain_s=duration - trace.duration_s if duration is not None else None,
+        completed_rps=_per_second(completed, duration),
+        successful_rps=_per_second(ok, duration),
+        offered_rps=_per_second(sum(counts.values()), trace.duration_s)
+        if publish and trace.mode == "open-loop"
+        else None,
+        error_rate=errors / completed if publish and completed else None,
+        timeout_rate=counts["timeout"] / completed if publish and completed else None,
+        generated_tokens_per_s=_per_second(sum(completion_tokens), duration)
+        if publish and ok and len(completion_tokens) == ok
+        else None,
+        usage_coverage=len(completion_tokens) / ok if publish and ok else None,
+        latency_s=_percentiles(latencies, publish),
+        ttft_s=_percentiles(ttfts, publish),
+        prompt_tokens=TokenMedian(
+            n=len(prompt_tokens),
+            p50=_rank(sorted(prompt_tokens), 0.50) if publish else None,
+        ),
+        completion_tokens=TokenMedian(
+            n=len(completion_tokens),
+            p50=_rank(sorted(completion_tokens), 0.50) if publish else None,
+        ),
+    )
+
+
+def _empty_counts() -> dict[RequestStatus, int]:
+    return {
+        "ok": 0,
+        "error": 0,
+        "timeout": 0,
+        "cancelled": 0,
+        "dropped_capacity": 0,
+        "dropped_scheduler": 0,
+    }
+
+
+def _rank[N: (int, float)](ordered: Sequence[N], p: float) -> N | None:
+    # Use the decimal probability so rounding cannot promote an exact rank.
+    return ordered[ceil(Fraction(str(p)) * len(ordered)) - 1] if ordered else None
+
+
+def _percentiles(values: list[float], publish: bool) -> Percentiles:
+    if not publish:
+        return Percentiles(n=len(values))
+    values.sort()
+    return Percentiles(
+        n=len(values),
+        p50=_rank(values, 0.50),
+        p95=_rank(values, 0.95),
+        p99=_rank(values, 0.99),
+    )
+
+
+def _per_second(count: int, seconds: float | None) -> float | None:
+    if seconds is None:
+        return None
+    # Keep token counts exact until the division, which may fit even for a large integer.
+    numerator, denominator = seconds.as_integer_ratio()
+    try:
+        return (count * denominator) / numerator
+    except OverflowError:
+        return None

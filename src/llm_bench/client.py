@@ -19,6 +19,7 @@ from llm_bench.metrics import (
     ErrorKind,
     FinishReason,
     TokenUsage,
+    valid_token_count,
 )
 
 
@@ -273,8 +274,8 @@ def _finish_reason(value: object) -> FinishReason | None:
 def _read_usage(value: object, previous: TokenUsage | None) -> TokenUsage | None:
     if not isinstance(value, dict):
         return previous
-    prompt = _token_count(value.get("prompt_tokens"))
-    completion = _token_count(value.get("completion_tokens"))
+    prompt = valid_token_count(value.get("prompt_tokens"))
+    completion = valid_token_count(value.get("completion_tokens"))
     if previous is not None:
         if prompt is None:
             prompt = previous.prompt_tokens
@@ -283,7 +284,3 @@ def _read_usage(value: object, previous: TokenUsage | None) -> TokenUsage | None
     if prompt is None and completion is None:
         return None
     return TokenUsage(prompt, completion)
-
-
-def _token_count(value: object) -> int | None:
-    return value if type(value) is int and value >= 0 else None
