@@ -14,6 +14,7 @@ from httpx_sse import EventSource, SSEError
 from llm_bench.config import BenchConfig
 from llm_bench.metrics import (
     Attempt,
+    AttemptCancelled,
     AttemptStatus,
     ErrorKind,
     FinishReason,
@@ -85,6 +86,7 @@ class ChatClient:
         completion = _Completion()
         response = None
         http_status = None
+        cancelled_at = None
         status: AttemptStatus = "ok"
         error_kind: ErrorKind | None = None
         try:
@@ -111,6 +113,8 @@ class ChatClient:
                     if content_type.strip().lower() != "application/json":
                         raise _ProtocolError
                     _read_json(await response.aread(), completion)
+        except asyncio.CancelledError:
+            cancelled_at = loop.time()
         except (TimeoutError, httpx.TimeoutException):
             status = "timeout"
         except httpx.HTTPStatusError:
@@ -122,12 +126,20 @@ class ChatClient:
         finally:
             ended_at = loop.time()
             if response is not None and not response.is_closed:
-                await _close_response(response)
+                close_task = asyncio.create_task(response.aclose())
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    if cancelled_at is None:
+                        cancelled_at = loop.time()
+                    await close_task
 
-        if ended_at >= deadline:
+        if cancelled_at is not None:
+            status, ended_at, error_kind = "cancelled", cancelled_at, None
+        elif ended_at >= deadline:
             status, error_kind = "timeout", None
 
-        return Attempt(
+        attempt = Attempt(
             started_at=started_at,
             ended_at=ended_at,
             status=status,
@@ -137,6 +149,9 @@ class ChatClient:
             finish_reason=completion.finish_reason,
             usage=completion.usage,
         )
+        if status == "cancelled":
+            raise AttemptCancelled(attempt)
+        return attempt
 
     def _payload(self, prompt: str) -> dict[str, object]:
         generation = self._generation
@@ -150,15 +165,6 @@ class ChatClient:
         if generation.stream and generation.include_usage:
             payload["stream_options"] = {"include_usage": True}
         return payload
-
-
-async def _close_response(response: httpx.Response) -> None:
-    close_task = asyncio.create_task(response.aclose())
-    try:
-        await asyncio.shield(close_task)
-    except asyncio.CancelledError:
-        await close_task
-        raise
 
 
 async def _read_sse(
