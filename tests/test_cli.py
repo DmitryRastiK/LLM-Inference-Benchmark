@@ -251,9 +251,11 @@ def test_interrupt_during_publication_keeps_saved_path(
 def inject_sigint_during_write(monkeypatch: pytest.MonkeyPatch) -> None:
     write_run = cli.write_run
 
-    def interrupt(config: BenchConfig, trace: RunTrace, summary: RunSummary) -> Path:
+    def interrupt(
+        config: BenchConfig, trace: RunTrace, summary: RunSummary, *, demo: bool = False
+    ) -> Path:
         signal.raise_signal(signal.SIGINT)
-        return write_run(config, trace, summary)
+        return write_run(config, trace, summary, demo=demo)
 
     monkeypatch.setattr(cli, "write_run", interrupt)
 

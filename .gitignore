@@ -8,3 +8,4 @@ dist/
 /mlflow.db
 /mlflow.db-*
 /mlruns/
+/models/

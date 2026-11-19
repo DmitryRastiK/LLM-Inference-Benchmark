@@ -1,0 +1,27 @@
+[target]
+base_url = "http://127.0.0.1:11434/v1"
+backend = "ollama"
+model = "qwen2.5-1.5b-q4-k-m"
+model_revision = "91cad51170dc346986eccefdc2dd33a9da36ead9"
+weights_digest = "sha256:6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"
+model_format = "GGUF"
+quantization = "Q4_K_M"
+compute = "cpu"
+
+[load]
+mode = "closed-loop"
+duration_s = 30
+warmup_s = 5
+timeout_s = 60
+concurrency = 1
+max_in_flight = 1
+
+[workload]
+seed = 17
+prompts_file = "prompts-short.txt"
+
+[generation]
+stream = true
+include_usage = true
+max_tokens = 64
+temperature = 0.0

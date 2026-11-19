@@ -1,0 +1,29 @@
+# Неподтверждённый профиль удалённого GPU. Запустите vLLM с --dtype half.
+# Используйте SSH-туннель до порта 8000 или задайте BENCH_BASE_URL.
+[target]
+base_url = "http://127.0.0.1:8000/v1"
+backend = "vllm"
+model = "Qwen/Qwen2.5-1.5B-Instruct"
+model_revision = "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
+weights_digest = "sha256:dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee"
+model_format = "Safetensors"
+quantization = "none"
+compute = "gpu"
+
+[load]
+mode = "closed-loop"
+duration_s = 30
+warmup_s = 5
+timeout_s = 60
+concurrency = 1
+max_in_flight = 1
+
+[workload]
+seed = 17
+prompts_file = "prompts-short.txt"
+
+[generation]
+stream = true
+include_usage = true
+max_tokens = 64
+temperature = 0.0

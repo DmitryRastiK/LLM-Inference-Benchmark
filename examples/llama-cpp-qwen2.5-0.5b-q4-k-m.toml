@@ -1,0 +1,27 @@
+[target]
+base_url = "http://127.0.0.1:8080/v1"
+backend = "llama.cpp"
+model = "qwen2.5-0.5b-q4-k-m"
+model_revision = "9217f5db79a29953eb74d5343926648285ec7e67"
+weights_digest = "sha256:74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+model_format = "GGUF"
+quantization = "Q4_K_M"
+compute = "cpu"
+
+[load]
+mode = "closed-loop"
+duration_s = 30
+warmup_s = 5
+timeout_s = 60
+concurrency = 1
+max_in_flight = 1
+
+[workload]
+seed = 17
+prompts_file = "prompts-short.txt"
+
+[generation]
+stream = true
+include_usage = true
+max_tokens = 64
+temperature = 0.0

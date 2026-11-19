@@ -59,7 +59,9 @@ class TrackingError(Exception):
         super().__init__("MLflow publication failed")
 
 
-def write_run(config: BenchConfig, trace: RunTrace, summary: RunSummary) -> Path:
+def write_run(
+    config: BenchConfig, trace: RunTrace, summary: RunSummary, *, demo: bool = False
+) -> Path:
     """Write all three artifacts before exposing the final run directory."""
     output_dir = config.storage.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +94,8 @@ def write_run(config: BenchConfig, trace: RunTrace, summary: RunSummary) -> Path
             "python_version": platform.python_version(),
         },
     }
+    if demo:
+        manifest["demo"] = True
     with TemporaryDirectory(prefix=".run-", dir=output_dir) as directory:
         staging = Path(directory)
         _write_json(staging / "manifest.json", manifest)
@@ -240,15 +244,29 @@ def _publish_run(run_dir: Path, tracking_uri: str) -> str:
     run_id: str | None = None
     client = None
     try:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        demo = manifest.get("demo") is True
+        if demo:
+            os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+
         from mlflow import MlflowClient
         from mlflow.entities import Metric, Param
 
-        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
         summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
         status = manifest["status"]
         client = MlflowClient(tracking_uri=_tracking_uri_for_cwd(tracking_uri))
+        experiment_id = "0"
+        if demo:
+            experiment = client.get_experiment_by_name("bench-demo")
+            if experiment is None:
+                artifacts = (run_dir.parent.parent / "mlflow-artifacts").resolve()
+                experiment_id = client.create_experiment(
+                    "bench-demo", artifact_location=artifacts.as_uri()
+                )
+            else:
+                experiment_id = experiment.experiment_id
         run = client.create_run(
-            experiment_id="0",
+            experiment_id=experiment_id,
             tags={"local_run_id": manifest["run_id"], "benchmark_status": status},
         )
         run_id = run.info.run_id

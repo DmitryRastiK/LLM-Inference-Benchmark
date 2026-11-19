@@ -2,6 +2,26 @@
 
 Python CLI для нагрузочного тестирования inference-серверов через `POST /v1/chat/completions`. Требуются Python 3.12 и `uv`.
 
+## Демонстрация без модели
+
+```sh
+uv run --locked bench demo
+```
+
+Команда запускает локальную SSE-заглушку, проводит два прогона (`closed-loop` и `open-loop`) и останавливает сервер. В `runs/demo-<UUID>/` остаются два набора артефактов, SQLite `tracking.db`, копии артефактов MLflow и `report.html`. Выходной JSON содержит `demo_dir`, путь `report` и идентификаторы обоих прогонов. Результаты помечены в отчёте как демонстрационные.
+
+```mermaid
+flowchart LR
+    CLI["bench run / bench demo"] --> Load["Планировщик и HTTP-клиент"]
+    Load --> Backend["Inference-сервер или SSE-заглушка"]
+    Load --> Summary["События и метрики"]
+    Summary --> Runs["Локальные JSON и JSONL"]
+    Runs --> MLflow["MLflow Tracking / SQLite"]
+    Runs --> Report["bench report / HTML"]
+```
+
+HTTP, планирование и замеры выполняются в одном асинхронном процессе. Запись и регистрация начинаются после завершения измерения. Локальные файлы остаются доступны при сбое MLflow.
+
 ## Установка и проверка
 
 ```sh
@@ -9,10 +29,12 @@ uv sync --locked
 uv run --locked bench --help
 uv run --locked bench run --help
 uv run --locked bench report --help
+uv run --locked bench demo --help
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
 uv run --locked pytest -m "not slow" --cov=llm_bench --cov-fail-under=70
+uv run --locked pre-commit run --all-files
 ```
 
 Для установки Git-хуков выполните `uv run --locked pre-commit install`.
@@ -67,3 +89,101 @@ uv run --locked bench report runs/UUID-1 runs/UUID-2 --output comparison.html
 ```
 
 Откройте HTML в браузере. Он содержит таблицы, графики задержки и пропускной способности, условия прогонов и предупреждения о неполных данных. Отчёт читает локальные `manifest.json` и `summary.json` и работает без подключения к MLflow.
+
+Для просмотра обычных прогонов в MLflow запустите UI из того же рабочего каталога и откройте `http://127.0.0.1:5000`.
+
+```sh
+uv run --locked mlflow server --backend-store-uri sqlite:///mlflow.db --host 127.0.0.1 --port 5000
+```
+
+## Docker и CI
+
+```sh
+docker build -t llm-inference-benchmark:local .
+docker run --rm llm-inference-benchmark:local --help
+```
+
+В образ входят Python 3.12 и зависимости из `uv.lock`. Inference-сервер запускается отдельно. SQLite используется внутри процесса CLI. Чтобы сохранить `runs/`, `mlflow.db` и `mlruns/` при настройках по умолчанию, подключите каталог или том к рабочему каталогу `/home/bench` и дайте пользователю контейнера с UID 10001 право записи. Сценарий GitHub Actions проверяет проект, запускает демонстрацию и собирает образ. Модель в CI не требуется. [Конфигурация CI](.github/workflows/ci.yml)
+
+## Реальные модели на CPU
+
+В [examples/](examples/) есть восемь профилей для Ollama и llama.cpp. Для одинаковых весов импортируйте в оба сервера один официальный GGUF. Ревизия и SHA-256 каждого файла указаны в соответствующем TOML. Например, Qwen2.5-0.5B-Instruct `Q4_K_M` можно получить так.
+
+```sh
+mkdir -p models
+curl -fL 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf' \
+  -o models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+sha256sum models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+```
+
+Для `Q8_0` замените суффикс файла на `-q8_0.gguf`. Для модели 1.5B используйте `Qwen/Qwen2.5-1.5B-Instruct-GGUF`, ревизию `91cad51170dc346986eccefdc2dd33a9da36ead9` и имя `qwen2.5-1.5b-instruct-<квант>.gguf`. Сверьте вывод `sha256sum` с `weights_digest` профиля. [Файлы модели 0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67) · [Файлы модели 1.5B](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/tree/91cad51170dc346986eccefdc2dd33a9da36ead9)
+
+Для CPU-проверки используйте контекст 2048, четыре потока и один параллельный запрос. Запускайте по одному бэкенду за раз. Для [Ollama v0.12.11](https://github.com/ollama/ollama/releases/tag/v0.12.11) запустите сервер и импортируйте веса в другом терминале.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+```
+
+```sh
+cat > models/Modelfile <<'EOF'
+FROM ./qwen2.5-0.5b-instruct-q4_k_m.gguf
+PARAMETER num_ctx 2048
+PARAMETER num_thread 4
+PARAMETER num_gpu 0
+EOF
+ollama create qwen2.5-0.5b-q4-k-m -f models/Modelfile
+uv run --locked bench run --config examples/ollama-qwen2.5-0.5b-q4-k-m.toml
+```
+
+Для [llama.cpp b7124](https://github.com/ggml-org/llama.cpp/releases/tag/b7124) запустите CPU-бинарник и затем CLI в другом терминале.
+
+```sh
+llama-server --host 127.0.0.1 --port 8080 \
+  --model models/qwen2.5-0.5b-instruct-q4_k_m.gguf --alias qwen2.5-0.5b-q4-k-m \
+  --ctx-size 2048 --threads 4 --threads-batch 4 --parallel 1 --n-gpu-layers 0
+```
+
+```sh
+uv run --locked bench run --config examples/llama-cpp-qwen2.5-0.5b-q4-k-m.toml
+```
+
+Для другой комбинации используйте файл весов и псевдоним модели из соответствующего TOML. Для отдельной проверки API укажите путь к профилю явно.
+
+```sh
+BENCH_REAL_BACKEND_CONFIG=examples/llama-cpp-qwen2.5-0.5b-q4-k-m.toml \
+  uv run --locked pytest -q -m slow tests/test_real_backend.py
+```
+
+Укажите в копии профиля фактическую версию рантайма, оборудование, ОС, сеть, шаблон чата и настройки сервера. Для сравнения выполните минимум три повтора с одинаковыми весами, промптами, seed, прогревом и профилем нагрузки. Для длинных запросов используйте отдельную серию с `prompts-long.txt`. После таймаутов и перегрузки дождитесь освобождения сервера или перезапустите его, затем зафиксируйте состояние перед повтором. [Методика и формулы](docs/requirements.md#методика-сравнений)
+
+### Статус CPU-профилей
+
+| Qwen2.5-Instruct | GGUF | Ollama v0.12.11 | llama.cpp b7124 |
+| --- | --- | --- | --- |
+| 0.5B | `Q4_K_M` | Smoke прошёл на CPU | Smoke прошёл на CPU |
+| 0.5B | `Q8_0` | Прогон не выполнен | Прогон не выполнен |
+| 1.5B | `Q4_K_M` | Прогон не выполнен | Прогон не выполнен |
+| 1.5B | `Q8_0` | Прогон не выполнен | Прогон не выполнен |
+
+Оба прогона выполнили команды `bench run` из примеров выше с подстановкой временных loopback-портов и фактических метаданных. Использованы файл `qwen2.5-0.5b-instruct-q4_k_m.gguf` с проверенным SHA-256 из TOML, `prompts-short.txt`, seed 17, streaming, closed-loop с одним активным запросом, прогрев 5 с, измерение 30 с, таймаут 60 с, `max_tokens = 64` и `temperature = 0`.
+
+Хост проверки — AMD Ryzen 5 5500U, 14 ГиБ ОЗУ по `free -h`, Ubuntu 22.04, Linux 6.8. Ollama использовал CPU-библиотеки из исходников v0.12.11 в контейнере Debian 12 с лимитами 4 CPU и 2 ГиБ. llama.cpp использовал официальный CPU-бинарник b7124 на хосте. Логи обоих серверов подтвердили работу на CPU. В хосте есть встроенная AMD Radeon Graphics. Проверка на физическом хосте без GPU остаётся открытой.
+
+| Бэкенд | Успешные запросы | TTFT, N | TTFT p50 | Generated tokens/s | Покрытие usage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ollama | 25 | 25 | 203,4 мс | 51,89 | 100% |
+| llama.cpp | 34 | 34 | 22,6 мс | 56,87 | 100% |
+
+Оба прогона зарегистрированы в SQLite/MLflow и прошли отдельный streaming smoke-тест. Эта серия проверяет работоспособность профилей по одному прогону на бэкенд. [Журнал проверки](docs/implementation-plan.md#журнал)
+
+## Удалённый GPU
+
+Профиль [vLLM FP16](examples/vllm-qwen2.5-1.5b-fp16.toml) подготовлен для Qwen2.5-1.5B-Instruct в Safetensors. Вариант для проверки на T4 16 ГБ — Linux, Python 3.12, vLLM 0.10.2 с CUDA 12.8 и совместимым драйвером NVIDIA. `--dtype half` загружает модель в FP16. На GPU-хосте с этим окружением запустите сервер.
+
+```sh
+VLLM_USE_V1=0 vllm serve Qwen/Qwen2.5-1.5B-Instruct \
+  --revision 989aa7980e4cf806f80c7fef2b1adb7bc71aa306 --dtype half \
+  --host 127.0.0.1 --port 8000 --max-model-len 2048 --max-num-seqs 1 --enforce-eager
+```
+
+Подключите порт 8000 через SSH-туннель или задайте доступный `BENCH_BASE_URL`. Зафиксируйте версию драйвера, CUDA, GPU и сетевой путь. Профиль пока не подтверждён прогоном на GPU. [Требования vLLM 0.10.2](https://docs.vllm.ai/en/v0.10.2/getting_started/installation/gpu.html) · [Модель](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306)

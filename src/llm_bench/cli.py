@@ -74,14 +74,14 @@ def _defer_sigint() -> Iterator[Callable[[], bool]]:
             signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
-def run_benchmark(config: BenchConfig) -> SavedRun:
+def run_benchmark(config: BenchConfig, *, demo: bool = False) -> SavedRun:
     """Measure, save locally, and publish a benchmark run."""
     with ExitStack() as finalization:
         with asyncio.Runner() as runner:
             trace, shutdown_interrupted = runner.run(_measure(config))
             interrupted = finalization.enter_context(_defer_sigint())
         summary = summarize(trace)
-        run_dir = write_run(config, trace, summary)
+        run_dir = write_run(config, trace, summary, demo=demo)
 
     if shutdown_interrupted or interrupted():
         phase = "pool_shutdown" if shutdown_interrupted else "local_finalization"
@@ -203,4 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(args.output)
         return 0
 
-    parser.exit(1, f"bench {args.command}: this command is not implemented yet.\n")
+    from llm_bench.demo import run_demo
+
+    with _cli_logging():
+        return run_demo()
