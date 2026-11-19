@@ -16,9 +16,9 @@ uv run --locked pytest -m "not slow" --cov=llm_bench --cov-fail-under=70
 
 Для установки Git-хуков выполните `uv run --locked pre-commit install`.
 
-## Конфигурация
+## Запуск бенчмарка
 
-Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. `src/llm_bench/client.py` выполняет отдельные запросы с JSON- или SSE-ответом, а `src/llm_bench/load.py` запускает фазы прогрева и измерения. `src/llm_bench/metrics.py` рассчитывает сводку из результатов измерения. Формулы можно проверить на фиксированных данных командой `uv run --locked pytest -q tests/test_metrics.py`.
+Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. Клиент `client.py` выполняет запросы, `load.py` запускает прогрев и измерение, `metrics.py` рассчитывает сводку, а `storage.py` сохраняет и регистрирует результат.
 
 Минимальный файл для проверки конфигурации — `benchmark.toml`.
 
@@ -33,4 +33,25 @@ prompts_file = "prompts.txt"
 
 `prompts.txt` хранится рядом с TOML в UTF-8. В каждой строке нужен один непустой промпт. `BENCH_BASE_URL`, `BENCH_MODEL` и `MLFLOW_TRACKING_URI` имеют приоритет над TOML. Ключ inference API задаётся через `BENCH_API_KEY`.
 
-`uv run --locked bench run --config benchmark.toml` проверяет конфигурацию. Каркас сообщает кодом 1, что запуск нагрузки ещё недоступен. Некорректные параметры дают код 2. Подключение нагрузки к CLI, `bench report` и `bench demo` относятся к следующим этапам. [Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)
+Укажите в `base_url` адрес работающего OpenAI-compatible сервера и запустите из рабочего каталога.
+
+```sh
+uv run --locked bench run --config benchmark.toml
+```
+
+По умолчанию сохраняются `runs/<UUID>/manifest.json`, `requests.jsonl` и `summary.json`. После записи запуск регистрируется в MLflow с локальной базой `mlflow.db` и копиями артефактов в `mlruns/`. Секция `[storage]` задаёт другой каталог `output_dir` и `tracking_uri`. Стандартный вывод содержит JSON с `run_dir`, `run_id` и `mlflow_run_id`. События прогона записываются в stderr как JSON.
+
+| Код | Результат |
+| --- | --- |
+| `0` | Полный прогон с успешными измерениями зарегистрирован в MLflow. |
+| `1` | Сбой, достижение лимита записей или отсутствие успешных измерений. При отказе MLflow локальный каталог доступен по `run_dir`. |
+| `2` | Ошибка входных параметров. |
+| `130` | Прогон прерван. Если измерение уже началось, собранные записи сохраняются. |
+
+Формулы, локальную SQLite и обработку ошибок CLI можно проверить без модели.
+
+```sh
+uv run --locked pytest -q tests/test_metrics.py tests/test_storage.py tests/test_cli.py
+```
+
+[Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)

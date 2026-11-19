@@ -4,3 +4,7 @@ __pycache__/
 dist/
 .env
 .env.*
+/runs/
+/mlflow.db
+/mlflow.db-*
+/mlruns/
