@@ -98,6 +98,14 @@ uv run --locked mlflow server --backend-store-uri sqlite:///mlflow.db --host 127
 
 ## Docker и CI
 
+Чтобы запустить демонстрацию без модели, используйте опубликованный образ для `linux/amd64`. [Docker Hub](https://hub.docker.com/r/dmitrytorov/llm-inference-benchmark/tags)
+
+```sh
+docker run --rm dmitrytorov/llm-inference-benchmark:latest demo
+```
+
+Для локальной сборки и проверки справки выполните команды ниже.
+
 ```sh
 docker build -t llm-inference-benchmark:local .
 docker run --rm llm-inference-benchmark:local --help
