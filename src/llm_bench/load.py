@@ -6,6 +6,7 @@ import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import cast
 
 from llm_bench.config import BenchConfig, ConfigError
 from llm_bench.metrics import (
@@ -19,6 +20,7 @@ from llm_bench.metrics import (
 )
 
 Complete = Callable[[str, float, float], Awaitable[Attempt]]
+CompleteWithCap = Callable[[str, float, float, int], Awaitable[Attempt]]
 MAX_RECORDS_PER_PHASE = 100_000
 
 
@@ -30,14 +32,11 @@ async def run_load(config: BenchConfig, complete: Complete) -> RunTrace:
         ("measurement", profile.duration_s),
     )
     rate = profile.target_rps
-    if rate is not None:
-        # The first slot beyond the record limit must be outside each phase.
-        first_excess_slot = MAX_RECORDS_PER_PHASE / rate
-        for name, duration in durations:
-            if first_excess_slot < duration:
-                raise ConfigError(
-                    f"{name} exceeds {MAX_RECORDS_PER_PHASE} open-loop slots"
-                )
+    schedules = (
+        {name: _schedule(rate, duration, name, config) for name, duration in durations}
+        if rate is not None
+        else {}
+    )
 
     started_at_utc = datetime.now(UTC)
     loop = asyncio.get_running_loop()
@@ -51,7 +50,7 @@ async def run_load(config: BenchConfig, complete: Complete) -> RunTrace:
         phase = _Phase(config, complete, name, start, duration, records)
         try:
             if rate is not None:
-                await phase.open_loop(rate)
+                await phase.open_loop(schedules[name])
             elif await phase.closed_loop():
                 partial_reason = "record_limit"
         except asyncio.CancelledError:
@@ -81,11 +80,12 @@ class _Phase:
     records: list[RequestRecord]
     loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
 
-    async def open_loop(self, rate: float) -> None:
+    async def open_loop(self, offsets: list[float]) -> None:
         end = self.start + self.duration
         pending: dict[int, tuple[int, float]] = {}
         workload = self.config.workload
         prompt_rng = _prompt_rng(workload.seed, self.name)
+        periodic = self.config.load.arrival == "periodic"
         owner = asyncio.current_task()
         assert owner is not None
         initial_cancellations = owner.cancelling()
@@ -111,14 +111,16 @@ class _Phase:
 
         try:
             async with asyncio.TaskGroup() as group:
-                for index in range(MAX_RECORDS_PER_PHASE):
-                    offset = index / rate
-                    if offset >= self.duration:
-                        break
+                for index, offset in enumerate(offsets):
                     scheduled_at = self.start + offset
                     prompt_id = prompt_rng.randrange(len(workload.prompts))
                     await self.sleep_until(scheduled_at)
-                    window_end = min(self.start + (index + 1) / rate, end)
+                    # A Poisson arrival does not expire when another user arrives.
+                    window_end = (
+                        self.start + offsets[index + 1]
+                        if periodic and index + 1 < len(offsets)
+                        else end
+                    )
                     if self.loop.time() >= window_end:
                         self.records.append(
                             RequestRecord(
@@ -221,17 +223,44 @@ class _Phase:
 
     async def attempt(self, prompt_id: int, started_at: float) -> Attempt:
         try:
-            return await self.complete(
-                self.config.workload.prompts[prompt_id],
-                started_at + self.config.load.timeout_s,
-                started_at,
-            )
+            workload = self.config.workload
+            prompt = workload.prompts[prompt_id]
+            deadline = started_at + self.config.load.timeout_s
+            caps = workload.max_tokens_by_prompt
+            if caps is not None:
+                complete = cast(CompleteWithCap, self.complete)
+                return await complete(prompt, deadline, started_at, caps[prompt_id])
+            return await self.complete(prompt, deadline, started_at)
         except AttemptCancelled as cancellation:
             return cancellation.attempt
         except asyncio.CancelledError:
             return Attempt(started_at, self.loop.time(), "cancelled")
 
 
+def _schedule(
+    rate: float, duration: float, phase: Phase, config: BenchConfig
+) -> list[float]:
+    arrivals = (
+        _seeded_rng(f"arrivals:{config.workload.seed}:{phase}")
+        if config.load.arrival == "poisson"
+        else None
+    )
+    offsets: list[float] = []
+    offset = 0.0
+    for index in range(MAX_RECORDS_PER_PHASE + 1):
+        offset = (
+            index / rate if arrivals is None else offset + arrivals.expovariate(rate)
+        )
+        if offset >= duration:
+            return offsets
+        offsets.append(offset)
+    raise ConfigError(f"{phase} exceeds {MAX_RECORDS_PER_PHASE} open-loop slots")
+
+
 def _prompt_rng(seed: int, phase: Phase, client_id: int | None = None) -> random.Random:
     key = f"{seed}:{phase}" if client_id is None else f"{seed}:{phase}:{client_id}"
+    return _seeded_rng(key)
+
+
+def _seeded_rng(key: str) -> random.Random:
     return random.Random(int.from_bytes(hashlib.sha256(key.encode()).digest()))

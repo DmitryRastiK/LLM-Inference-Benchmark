@@ -8,6 +8,12 @@ from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import numpy as np
+import plotly.graph_objects as go  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from plotly.offline import get_plotlyjs  # type: ignore[import-untyped]
+from plotly.subplots import make_subplots  # type: ignore[import-untyped]
+
 from llm_bench.storage import SCHEMA_VERSION
 
 type Document = dict[str, object]
@@ -38,6 +44,7 @@ _METADATA = {
         "backend": "Backend",
         "backend_version": "Версия backend",
         "model": "Модель",
+        "endpoint": "API",
         "model_revision": "Ревизия модели",
         "weights_digest": "Хеш весов",
         "model_format": "Формат модели",
@@ -54,6 +61,7 @@ _METADATA = {
     },
     "load": {
         "mode": "Режим нагрузки",
+        "arrival": "Распределение интервалов",
         "duration_s": "Период измерения, с",
         "warmup_s": "Прогрев, с",
         "timeout_s": "Таймаут, с",
@@ -70,6 +78,8 @@ _METADATA = {
     },
     "workload": {
         "seed": "Seed",
+        "dataset": "Набор запросов",
+        "fingerprint": "Версия набора запросов",
         "prompt_count": "Число промптов",
         "prompts_sha256": "SHA-256 промптов",
     },
@@ -89,6 +99,7 @@ _PERCENTAGES = {"error_rate", "timeout_rate", "usage_coverage"}
 _SAMPLES = {
     "latency_s": "Задержка",
     "ttft_s": "TTFT",
+    "tpot_s": "TPOT",
     "prompt_tokens": "Входные токены",
     "completion_tokens": "Выходные токены",
 }
@@ -143,9 +154,18 @@ class ReportError(ValueError):
 
 
 @dataclass(frozen=True)
-class _Run:
+class ReportRun:
+    directory: Path
     manifest: Document
     result: Document
+
+    @property
+    def target(self) -> Document:
+        return _object(self.manifest, "target")
+
+    @property
+    def load(self) -> Document:
+        return _object(self.manifest, "load")
 
     def metric(self, key: str, section: str = "") -> object:
         if self.manifest.get("status") == "partial" or self.result.get(
@@ -160,24 +180,25 @@ def write_report(run_dirs: Sequence[Path], output: Path) -> None:
     """Write a standalone HTML comparison without contacting MLflow."""
     if not run_dirs:
         raise ReportError("Укажите хотя бы один каталог прогона")
-    groups: dict[str, list[_Run]] = {name: [] for name in _GROUPS}
+    groups: dict[str, list[ReportRun]] = {name: [] for name in _GROUPS}
     destination = output.resolve()
     for folder in run_dirs:
-        for artifact in ("manifest.json", "summary.json", "requests.jsonl"):
+        for artifact in (
+            "manifest.json",
+            "summary.json",
+            "requests.jsonl",
+            "requests.parquet",
+            "system.parquet",
+            "events.out.tfevents",
+        ):
             if destination == (folder / artifact).resolve():
                 raise ReportError(f"Выходной файл совпадает с артефактом {artifact}")
-        manifest = _read(folder / "manifest.json", _METADATA)
-        summary_path = folder / "summary.json"
-        result = _read(
-            summary_path,
-            (*_SAMPLES, "counts", "warmup_counts", "by_prompt", "finish_reasons"),
-        )
-        _validate_measurements(result, summary_path)
-        compute = _object(manifest, "target").get("compute")
+        run = read_run(folder)
+        compute = run.target.get("compute")
         group = (
             compute if isinstance(compute, str) and compute in _GROUPS else "unknown"
         )
-        groups[group].append(_Run(manifest, result))
+        groups[group].append(run)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -196,6 +217,26 @@ def write_report(run_dirs: Sequence[Path], output: Path) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def read_run(folder: Path) -> ReportRun:
+    manifest = _read(folder / "manifest.json", _METADATA)
+    summary_path = folder / "summary.json"
+    result = _read(
+        summary_path,
+        (
+            "latency_s",
+            "ttft_s",
+            "prompt_tokens",
+            "completion_tokens",
+            "counts",
+            "warmup_counts",
+            "by_prompt",
+            "finish_reasons",
+        ),
+    )
+    _validate_measurements(result, summary_path)
+    return ReportRun(folder, manifest, result)
 
 
 def _read(path: Path, sections: Iterable[str]) -> Document:
@@ -241,9 +282,11 @@ def _validate_measurements(data: Document, path: Path) -> None:
         for status in _COUNTS:
             count(_object(data, section).get(status), f"{section}.{status}")
     for section in _SAMPLES:
+        if section == "tpot_s" and section not in data:
+            continue
         sample = _object(data, section)
         count(sample.get("n"), f"{section}.n")
-        if section in {"latency_s", "ttft_s"}:
+        if section in {"latency_s", "ttft_s", "tpot_s"}:
             for rank in ("p50", "p95", "p99"):
                 measurement(sample.get(rank), f"{section}.{rank}")
         elif sample.get("p50") is not None:
@@ -312,23 +355,27 @@ def _table(
     )
 
 
-def _render(groups: dict[str, list[_Run]]) -> str:
+def _render(groups: dict[str, list[ReportRun]]) -> str:
     links = "".join(
         f'<a href="#{key}">{_GROUPS[key]}</a>' for key, runs in groups.items() if runs
     )
-    sections = "".join(_group(key, runs) for key, runs in groups.items() if runs)
+    figures = {key: build_charts(runs) for key, runs in groups.items() if runs}
+    sections = "".join(
+        _group(key, runs, figures[key]) for key, runs in groups.items() if runs
+    )
+    plotly = f"<script>{get_plotlyjs()}</script>" if any(figures.values()) else ""
     return (
         '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<title>Отчёт бенчмарка</title>"
-        f"<style>{_CSS}</style></head><body><main><h1>Отчёт бенчмарка</h1>"
+        f"<style>{_CSS}</style>{plotly}</head><body><main><h1>Отчёт бенчмарка</h1>"
         "<p>Группы CPU, GPU и неизвестной среды сравниваются отдельно. "
         "«—» означает, что значение отсутствует.</p>"
         f'<nav aria-label="Группы оборудования">{links}</nav>{sections}</main></body></html>'
     )
 
 
-def _group(key: str, runs: Sequence[_Run]) -> str:
+def _group(key: str, runs: Sequence[ReportRun], figures: Sequence[go.Figure]) -> str:
     labels = [f"Прогон {number}" for number in range(1, len(runs) + 1)]
     comparison = []
     metadata = []
@@ -386,7 +433,11 @@ def _group(key: str, runs: Sequence[_Run]) -> str:
                 False,
             )
         )
-        ranks = ("p50", "p95", "p99") if field in {"latency_s", "ttft_s"} else ("p50",)
+        ranks = (
+            ("p50", "p95", "p99")
+            if field in {"latency_s", "ttft_s", "tpot_s"}
+            else ("p50",)
+        )
         rows.extend(
             (
                 f"{label} {rank}" + (", с" if len(ranks) > 1 else ""),
@@ -396,6 +447,11 @@ def _group(key: str, runs: Sequence[_Run]) -> str:
             for rank in ranks
         )
 
+    interactive = "".join(
+        f'<div role="group" aria-label="{escape(str(figure.layout.title.text))}">'
+        f"{figure.to_html(full_html=False, include_plotlyjs=False)}</div>"
+        for figure in figures
+    )
     warnings = "".join(
         _run_notes(label, run) for label, run in zip(labels, runs, strict=True)
     )
@@ -409,15 +465,203 @@ def _group(key: str, runs: Sequence[_Run]) -> str:
         f'<section id="{key}"><h2>{_GROUPS[key]}</h2>'
         f"{''.join(comparison)}{warnings}<h3>Измерения</h3>"
         f"{_table(['Метрика', *labels], rows, 'Измерения')}"
-        "<h3>Графики</h3><p>Шкала каждого графика идёт от нуля до максимума в группе.</p>"
-        f'<div class="charts">{charts}</div>'
+        "<h3>Графики</h3><p>На линейных графиках показана медиана повторов на каждом уровне нагрузки.</p>"
+        f'<div class="charts">{charts}</div>{interactive}'
         "<details open><summary>Условия прогонов</summary>"
         f"{_table(['Параметр', *labels], metadata, 'Условия прогонов')}</details>"
         f'<h3>Состав нагрузки</h3><div class="details">{details}</div></section>'
     )
 
 
-def _run_notes(label: str, run: _Run) -> str:
+def _load_curves(
+    runs: Sequence[ReportRun], mode: str, x_key: str
+) -> list[list[tuple[float, ReportRun]]]:
+    groups: dict[str, list[tuple[float, ReportRun]]] = {}
+    for run in runs:
+        x = _number(run.load.get(x_key))
+        if run.load.get("mode") != mode or x is None:
+            continue
+        ignored = {x_key, "duration_s"}
+        if mode == "closed-loop":
+            ignored.add("max_in_flight")
+        condition = {
+            field: _object(run.manifest, field)
+            for field in ("target", "workload", "generation")
+        }
+        condition["load"] = {
+            key: value for key, value in run.load.items() if key not in ignored
+        }
+        group = json.dumps(condition, sort_keys=True)
+        groups.setdefault(group, []).append((x, run))
+    return [sorted(points, key=lambda point: point[0]) for points in groups.values()]
+
+
+def _ttft_samples(run: ReportRun) -> list[float]:
+    if run.manifest.get("status") != "complete" or run.result.get("partial_reason"):
+        return []
+    parquet = run.directory / "requests.parquet"
+    legacy = run.directory / "requests.jsonl"
+    columns = ["phase", "status", "ttft_s"]
+    try:
+        if parquet.is_file():
+            rows = pq.ParquetFile(parquet).iter_batches(columns=columns)
+            return [
+                value
+                for batch in rows
+                for row in batch.to_pylist()
+                if (value := _valid_ttft(row)) is not None
+            ]
+        if legacy.is_file():
+            with legacy.open(encoding="utf-8") as stream:
+                return [
+                    value
+                    for line in stream
+                    if (value := _valid_ttft(json.loads(line))) is not None
+                ]
+    except (OSError, ValueError, RecursionError):
+        raise ReportError(f"Не удалось прочитать замеры в {run.directory}") from None
+    return []
+
+
+def _valid_ttft(row: object) -> float | None:
+    if (
+        isinstance(row, dict)
+        and row.get("phase") == "measurement"
+        and row.get("status") == "ok"
+    ):
+        return _number(row.get("ttft_s"))
+    return None
+
+
+def build_charts(runs: Sequence[ReportRun]) -> list[go.Figure]:
+    figures = []
+    latency = go.Figure()
+    throughput = make_subplots(specs=[[{"secondary_y": True}]])
+    hist = go.Figure()
+
+    labels = {
+        str(run.directory): (
+            f"Прогон {index} · "
+            + " · ".join(
+                escape(str(value))
+                for field in ("backend", "model", "quantization")
+                if isinstance(value := run.target.get(field), str)
+            )
+        )
+        for index, run in enumerate(runs, 1)
+    }
+    for points in _load_curves(runs, "open-loop", "target_rps"):
+        name = labels[str(points[0][1].directory)]
+        for rank in ("p50", "p95", "p99"):
+            _add_curve(latency, points, f"{name} · {rank}", rank, section="latency_s")
+    if latency.data:
+        latency.update_layout(
+            title="Задержка от интенсивности нагрузки",
+            xaxis_title="Целевой RPS",
+            yaxis_title="Задержка, с",
+        )
+        figures.append(latency)
+
+    for points in _load_curves(runs, "closed-loop", "concurrency"):
+        name = labels[str(points[0][1].directory)]
+        _add_curve(
+            throughput,
+            points,
+            f"{name} · запросы/с",
+            "successful_rps",
+            secondary_y=False,
+        )
+        _add_curve(
+            throughput,
+            points,
+            f"{name} · токены/с",
+            "generated_tokens_per_s",
+            secondary_y=True,
+        )
+    if throughput.data:
+        throughput.update_layout(
+            title="Пропускная способность от числа клиентов",
+            xaxis_title="Виртуальные клиенты",
+        )
+        throughput.update_yaxes(title_text="Успешные запросы/с", secondary_y=False)
+        throughput.update_yaxes(title_text="Выходные токены/с", secondary_y=True)
+        figures.append(throughput)
+
+    distributions = [
+        (labels[str(run.directory)], samples)
+        for run in runs
+        if (samples := _ttft_samples(run))
+    ]
+    if distributions:
+        lower = min(min(samples) for _, samples in distributions)
+        upper = max(max(samples) for _, samples in distributions)
+        edges = np.linspace(lower, upper if upper > lower else lower + 0.001, 25)
+        for name, samples in distributions:
+            counts, _ = np.histogram(samples, bins=edges)
+            hist.add_trace(
+                go.Bar(
+                    name=f"{name} · N = {len(samples)}",
+                    x=((edges[1:] + edges[:-1]) / 2).tolist(),
+                    y=(counts / len(samples) * 100).tolist(),
+                    width=np.diff(edges).tolist(),
+                    opacity=0.55,
+                )
+            )
+        hist.update_layout(
+            title="Распределение TTFT",
+            barmode="overlay",
+            xaxis_title="TTFT, с",
+            yaxis_title="Доля ответов, %",
+        )
+        figures.append(hist)
+    for figure in figures:
+        figure.update_layout(
+            template="plotly_white",
+            margin=dict(l=60, r=60, b=55, t=55),
+            legend=dict(orientation="h", y=-0.2),
+        )
+    return figures
+
+
+def _add_curve(
+    figure: go.Figure,
+    points: Sequence[tuple[float, ReportRun]],
+    name: str,
+    metric: str,
+    *,
+    section: str = "",
+    secondary_y: bool | None = None,
+) -> None:
+    by_load: dict[float, list[float]] = {}
+    durations: dict[float, set[float]] = {}
+    for load, run in points:
+        if (value := _number(run.metric(metric, section))) is not None:
+            by_load.setdefault(load, []).append(value)
+            if (duration := _number(run.load.get("duration_s"))) is not None:
+                durations.setdefault(load, set()).add(duration)
+    if by_load:
+        trace = go.Scatter(
+            name=name,
+            x=list(by_load),
+            y=[float(np.median(values)) for values in by_load.values()],
+            customdata=[
+                (
+                    len(values),
+                    ", ".join(f"{n:g}" for n in sorted(durations.get(load, ()))) or "—",
+                )
+                for load, values in by_load.items()
+            ],
+            hovertemplate="Нагрузка %{x}<br>%{y:.4g}<br>Прогонов %{customdata[0]}"
+            "<br>Длительность, с: %{customdata[1]}",
+            mode="lines+markers",
+        )
+        if secondary_y is None:
+            figure.add_trace(trace)
+        else:
+            figure.add_trace(trace, row=1, col=1, secondary_y=secondary_y)
+
+
+def _run_notes(label: str, run: ReportRun) -> str:
     status = _STATUS.get(str(run.manifest.get("status")), "Статус неизвестен")
     reason = _REASONS.get(
         str(run.manifest.get("partial_reason") or run.result.get("partial_reason"))
@@ -458,7 +702,11 @@ def _run_notes(label: str, run: _Run) -> str:
 
 
 def _chart(
-    section: str, field: str, title: str, labels: Sequence[str], runs: Sequence[_Run]
+    section: str,
+    field: str,
+    title: str,
+    labels: Sequence[str],
+    runs: Sequence[ReportRun],
 ) -> str:
     values = [_number(run.metric(field, section)) for run in runs]
     largest = max((value for value in values if value is not None), default=0)
@@ -475,7 +723,7 @@ def _chart(
     return f"<figure><figcaption>{escape(title)}</figcaption>{''.join(bars)}</figure>"
 
 
-def _details(label: str, run: _Run) -> str:
+def _details(label: str, run: ReportRun) -> str:
     counts = _object(run.result, "counts")
     warmup = _object(run.result, "warmup_counts")
     totals = [

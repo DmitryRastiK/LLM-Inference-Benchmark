@@ -7,6 +7,16 @@ dependencies = [
     "httpx>=0.28,<1",
     "httpx-sse>=0.4,<0.5",
     "mlflow>=3.7,<4",
+    "numpy>=2,<3",
+    "nvidia-ml-py>=12",
+    "plotly>=6,<7",
+    "psutil>=6,<8",
+    "pyarrow>=17",
+    "pydantic>=2,<3",
+    "pyyaml>=6,<7",
+    "streamlit>=1.43,<2",
+    "tensorboard>=2.18,<3",
+    "tokenizers>=0.21,<1",
 ]
 
 [project.scripts]
@@ -14,7 +24,9 @@ bench = "llm_bench.cli:main"
 
 [dependency-groups]
 dev = [
+    "fastapi>=0.115,<1",
     "mypy>=1.15",
+    "types-PyYAML",
     "pre-commit>=4",
     "pytest>=8.3",
     "pytest-cov>=6",

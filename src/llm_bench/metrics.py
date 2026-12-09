@@ -3,11 +3,13 @@
 from asyncio import CancelledError
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
 from math import ceil
 from typing import Literal
+
+import numpy as np
 
 Phase = Literal["warmup", "measurement"]
 PartialReason = Literal["interrupted", "record_limit"]
@@ -37,6 +39,7 @@ class Attempt:
     http_status: int | None = None
     finish_reason: FinishReason | None = None
     usage: TokenUsage | None = None
+    last_text_at: float | None = None
 
     @property
     def latency_s(self) -> float | None:
@@ -47,6 +50,21 @@ class Attempt:
         if self.started_at is None or self.first_text_at is None:
             return None
         return self.first_text_at - self.started_at
+
+    @property
+    def tpot_s(self) -> float | None:
+        count = valid_token_count(self.usage.completion_tokens) if self.usage else None
+        if (
+            self.status != "ok"
+            or self.first_text_at is None
+            or self.last_text_at is None
+            or self.last_text_at <= self.first_text_at
+            or count is None
+            or count < 2
+        ):
+            return None
+        span, scale = (self.last_text_at - self.first_text_at).as_integer_ratio()
+        return span / (scale * (count - 1))
 
 
 class AttemptCancelled(CancelledError):
@@ -144,6 +162,7 @@ class RunSummary:
     ttft_s: Percentiles
     prompt_tokens: TokenMedian
     completion_tokens: TokenMedian
+    tpot_s: Percentiles = field(default_factory=lambda: Percentiles(n=0))
 
     @property
     def warmup_residual_load_unknown(self) -> bool:
@@ -170,6 +189,7 @@ def summarize(trace: RunTrace) -> RunSummary:
     finish_reasons: Counter[FinishReason] = Counter()
     latencies: list[float] = []
     ttfts: list[float] = []
+    tpots: list[float] = []
     prompt_tokens: list[int] = []
     completion_tokens: list[int] = []
     phase_start = trace.measurement_started_at
@@ -199,6 +219,8 @@ def summarize(trace: RunTrace) -> RunSummary:
             latencies.append(latency)
         if (ttft := attempt.ttft_s) is not None:
             ttfts.append(ttft)
+        if (tpot := attempt.tpot_s) is not None:
+            tpots.append(tpot)
         if attempt.usage is not None:
             if (
                 prompt_count := valid_token_count(attempt.usage.prompt_tokens)
@@ -246,6 +268,7 @@ def summarize(trace: RunTrace) -> RunSummary:
         usage_coverage=len(completion_tokens) / ok if publish and ok else None,
         latency_s=_percentiles(latencies, publish),
         ttft_s=_percentiles(ttfts, publish),
+        tpot_s=_percentiles(tpots, publish),
         prompt_tokens=TokenMedian(
             n=len(prompt_tokens),
             p50=_rank(sorted(prompt_tokens), 0.50) if publish else None,
@@ -269,20 +292,22 @@ def _empty_counts() -> dict[RequestStatus, int]:
 
 
 def _rank[N: (int, float)](ordered: Sequence[N], p: float) -> N | None:
+    return ordered[_rank_index(p, len(ordered))] if ordered else None
+
+
+def _rank_index(p: float, n: int) -> int:
     # Use the decimal probability so rounding cannot promote an exact rank.
-    return ordered[ceil(Fraction(str(p)) * len(ordered)) - 1] if ordered else None
+    return ceil(Fraction(str(p)) * n) - 1
 
 
 def _percentiles(values: list[float], publish: bool) -> Percentiles:
-    if not publish:
-        return Percentiles(n=len(values))
-    values.sort()
-    return Percentiles(
-        n=len(values),
-        p50=_rank(values, 0.50),
-        p95=_rank(values, 0.95),
-        p99=_rank(values, 0.99),
-    )
+    n = len(values)
+    if not publish or not n:
+        return Percentiles(n=n)
+    positions = [_rank_index(p, n) for p in (0.50, 0.95, 0.99)]
+    partitioned = np.partition(values, positions)
+    p50, p95, p99 = (float(partitioned[index]) for index in positions)
+    return Percentiles(n=n, p50=p50, p95=p95, p99=p99)
 
 
 def _per_second(count: int, seconds: float | None) -> float | None:

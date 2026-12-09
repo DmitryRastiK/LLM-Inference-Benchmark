@@ -15,6 +15,7 @@ from llm_bench.client import ChatClient
 from llm_bench.config import BenchConfig
 from llm_bench.metrics import RunSummary, RunTrace
 from llm_bench.storage import TrackingError
+from llm_bench.telemetry import SystemSample
 
 BASE_URL = "http://private-inference.example/v1"
 TRACKING_URI = "sqlite:///private-tracking.db"
@@ -22,7 +23,13 @@ API_KEY = "private-api-key"
 PROMPT = "private prompt text"
 RESPONSE = "private response text"
 MLFLOW_RUN_ID = "a" * 32
-ARTIFACTS = {"manifest.json", "requests.jsonl", "summary.json"}
+ARTIFACTS = {
+    "manifest.json",
+    "requests.jsonl",
+    "requests.parquet",
+    "summary.json",
+    "events.out.tfevents",
+}
 
 
 @pytest.fixture
@@ -252,10 +259,15 @@ def inject_sigint_during_write(monkeypatch: pytest.MonkeyPatch) -> None:
     write_run = cli.write_run
 
     def interrupt(
-        config: BenchConfig, trace: RunTrace, summary: RunSummary, *, demo: bool = False
+        config: BenchConfig,
+        trace: RunTrace,
+        summary: RunSummary,
+        *,
+        demo: bool = False,
+        system: list[SystemSample] | None = None,
     ) -> Path:
         signal.raise_signal(signal.SIGINT)
-        return write_run(config, trace, summary, demo=demo)
+        return write_run(config, trace, summary, demo=demo, system=system)
 
     monkeypatch.setattr(cli, "write_run", interrupt)
 
@@ -451,3 +463,48 @@ def test_local_write_error_has_no_result_path(
     assert not captured.out
     assert "FileExistsError" not in captured.err
     check_logs(captured.err)
+
+
+def test_sweep_limits_p95_using_complete_successful_points(
+    settings: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    yaml_path = settings.with_suffix(".yaml")
+    yaml_path.write_text(
+        f"""
+target:
+  base_url: {BASE_URL}
+  model: mock-model
+workload:
+  prompts_file: prompts.txt
+load:
+  mode: open-loop
+  max_in_flight: 8
+grid:
+  load.target_rps: [1, 2, 4, 8]
+""",
+        encoding="utf-8",
+    )
+    outcomes = {
+        1: (1.3, {"ok": 15, "error": 0}),
+        2: (1.8, {"ok": 25, "error": 0}),
+        4: (1.0, {"ok": 30, "dropped_capacity": 1}),
+        8: (2.1, {"ok": 50, "error": 0}),
+    }
+
+    def run(config: BenchConfig) -> cli.SavedRun:
+        rps = config.load.target_rps
+        assert rps is not None
+        p95, counts = outcomes[rps]
+        run_dir = settings.parent / str(rps)
+        run_dir.mkdir()
+        (run_dir / "summary.json").write_text(
+            json.dumps({"counts": counts, "latency_s": {"p95": p95}}),
+            encoding="utf-8",
+        )
+        return cli.SavedRun(run_dir, run_dir.name, None, 0)
+
+    monkeypatch.setattr(cli, "run_benchmark", run)
+    assert cli.main(["sweep", "--config", str(yaml_path), "--p95-limit", "2"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 5
+    assert json.loads(lines[-1]) == {"max_tested_rps_under_p95": 2, "p95_limit_s": 2}

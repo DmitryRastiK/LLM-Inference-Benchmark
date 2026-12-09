@@ -1,4 +1,4 @@
-"""Execute one OpenAI-compatible chat completion with a shared HTTP pool."""
+"""Execute one OpenAI-compatible generation request with a shared HTTP pool."""
 
 import asyncio
 import json
@@ -30,8 +30,17 @@ class _ProtocolError(Exception):
 @dataclass
 class _Completion:
     first_text_at: float | None = None
+    last_text_at: float | None = None
     finish_reason: FinishReason | None = None
     usage: TokenUsage | None = None
+
+    def record_text(self, text: object, received_at: float) -> None:
+        if text is not None and not isinstance(text, str):
+            raise _ProtocolError
+        if text:
+            if self.first_text_at is None:
+                self.first_text_at = received_at
+            self.last_text_at = received_at
 
 
 class ChatClient:
@@ -45,6 +54,7 @@ class ChatClient:
             logger = logging.getLogger(name)
             logger.setLevel(max(logger.level, logging.WARNING))
         self._model = config.target.model
+        self._endpoint = config.target.endpoint
         self._generation = config.generation
         max_connections = config.load.max_in_flight
         headers = {
@@ -80,11 +90,16 @@ class ChatClient:
         await self._http.__aexit__(exc_type, exc_value, traceback)
 
     async def complete(
-        self, prompt: str, deadline: float, started_at: float
+        self,
+        prompt: str,
+        deadline: float,
+        started_at: float,
+        max_tokens: int | None = None,
     ) -> Attempt:
         """Measure a completion against an absolute event-loop deadline."""
         loop = asyncio.get_running_loop()
         completion = _Completion()
+        responses = self._endpoint == "responses"
         response = None
         http_status = None
         cancelled_at = None
@@ -95,7 +110,7 @@ class ChatClient:
                 if loop.time() >= deadline:
                     raise TimeoutError
                 request = self._http.build_request(
-                    "POST", "chat/completions", json=self._payload(prompt)
+                    "POST", self._endpoint, json=self._payload(prompt, max_tokens)
                 )
                 response = await self._http.send(request, stream=True)
                 http_status = response.status_code
@@ -109,11 +124,17 @@ class ChatClient:
                     # httpx-sse checks the MIME type case-sensitively.
                     response.headers["content-type"] = "text/event-stream"
                     response.encoding = "utf-8-sig"
-                    await _read_sse(response, completion, loop, deadline)
+                    await _read_sse(
+                        response, completion, loop, deadline, responses=responses
+                    )
                 else:
                     if content_type.strip().lower() != "application/json":
                         raise _ProtocolError
-                    _read_json(await response.aread(), completion)
+                    payload = _decode_object(await response.aread())
+                    if responses:
+                        _read_responses(payload, completion)
+                    else:
+                        _read_json(payload, completion)
         except asyncio.CancelledError:
             cancelled_at = loop.time()
         except (TimeoutError, httpx.TimeoutException):
@@ -145,6 +166,7 @@ class ChatClient:
             ended_at=ended_at,
             status=status,
             first_text_at=completion.first_text_at,
+            last_text_at=completion.last_text_at,
             error_kind=error_kind,
             http_status=http_status,
             finish_reason=completion.finish_reason,
@@ -154,17 +176,21 @@ class ChatClient:
             raise AttemptCancelled(attempt)
         return attempt
 
-    def _payload(self, prompt: str) -> dict[str, object]:
+    def _payload(self, prompt: str, max_tokens: int | None) -> dict[str, object]:
         generation = self._generation
+        limit = generation.max_tokens if max_tokens is None else max_tokens
         payload: dict[str, object] = {
             "model": self._model,
-            "messages": [{"role": "user", "content": prompt}],
             "stream": generation.stream,
-            "max_tokens": generation.max_tokens,
             "temperature": generation.temperature,
         }
-        if generation.stream and generation.include_usage:
-            payload["stream_options"] = {"include_usage": True}
+        if self._endpoint == "responses":
+            payload.update(input=prompt, max_output_tokens=limit, store=False)
+        else:
+            payload["messages"] = [{"role": "user", "content": prompt}]
+            payload["max_tokens"] = limit
+            if generation.stream and generation.include_usage:
+                payload["stream_options"] = {"include_usage": True}
         return payload
 
 
@@ -173,6 +199,8 @@ async def _read_sse(
     completion: _Completion,
     loop: asyncio.AbstractEventLoop,
     deadline: float,
+    *,
+    responses: bool,
 ) -> None:
     async with aclosing(EventSource(response).aiter_sse()) as events:
         async for event in events:
@@ -189,6 +217,12 @@ async def _read_sse(
                 raise _ProtocolError
 
             payload = _decode_object(event.data)
+            if responses:
+                if completion.finish_reason is not None:
+                    raise _ProtocolError
+                _read_responses_event(payload, completion, received_at)
+                continue
+
             choices = _choices(payload)
             if choices:
                 if completion.finish_reason is not None:
@@ -200,19 +234,57 @@ async def _read_sse(
                     delta = {}
                 if not isinstance(delta, dict):
                     raise _ProtocolError
-                text = delta.get("content")
-                if text is not None and not isinstance(text, str):
-                    raise _ProtocolError
-                if text and completion.first_text_at is None:
-                    completion.first_text_at = received_at
+                completion.record_text(delta.get("content"), received_at)
                 if reason is not None:
                     completion.finish_reason = reason
             completion.usage = _read_usage(payload.get("usage"), completion.usage)
-    raise _ProtocolError
+    if not responses or completion.finish_reason is None:
+        raise _ProtocolError
 
 
-def _read_json(body: bytes, completion: _Completion) -> None:
-    payload = _decode_object(body)
+def _read_responses_event(
+    payload: dict[str, object], completion: _Completion, received_at: float
+) -> None:
+    match payload.get("type"):
+        case "response.output_text.delta":
+            delta = payload.get("delta")
+            if not isinstance(delta, str):
+                raise _ProtocolError
+            completion.record_text(delta, received_at)
+        case "response.completed" | "response.incomplete":
+            response = payload.get("response")
+            if not isinstance(response, dict):
+                raise _ProtocolError
+            _read_responses(response, completion)
+        case "error" | "response.failed":
+            raise _ProtocolError
+        case str():
+            pass
+        case _:
+            raise _ProtocolError
+
+
+def _read_responses(payload: dict[str, object], completion: _Completion) -> None:
+    if payload.get("error") is not None:
+        raise _ProtocolError
+    match payload.get("status"):
+        case "completed":
+            completion.finish_reason = "stop"
+        case "incomplete":
+            detail = payload.get("incomplete_details")
+            reason = detail.get("reason") if isinstance(detail, dict) else None
+            if reason == "max_output_tokens":
+                completion.finish_reason = "length"
+            elif reason == "content_filter":
+                completion.finish_reason = "content_filter"
+            else:
+                completion.finish_reason = "other"
+        case _:
+            raise _ProtocolError
+    completion.usage = _read_usage(payload.get("usage"), None, responses=True)
+
+
+def _read_json(payload: dict[str, object], completion: _Completion) -> None:
     choice = _first_choice(_choices(payload))
     message = choice.get("message")
     reason = _finish_reason(choice.get("finish_reason"))
@@ -237,7 +309,7 @@ def _decode_object(data: bytes | str) -> dict[str, object]:
         payload = json.loads(data, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         raise _ProtocolError from None
-    if not isinstance(payload, dict) or "error" in payload:
+    if not isinstance(payload, dict) or payload.get("error") is not None:
         raise _ProtocolError
     return payload
 
@@ -271,11 +343,17 @@ def _finish_reason(value: object) -> FinishReason | None:
             raise _ProtocolError
 
 
-def _read_usage(value: object, previous: TokenUsage | None) -> TokenUsage | None:
+def _read_usage(
+    value: object, previous: TokenUsage | None, *, responses: bool = False
+) -> TokenUsage | None:
     if not isinstance(value, dict):
         return previous
-    prompt = valid_token_count(value.get("prompt_tokens"))
-    completion = valid_token_count(value.get("completion_tokens"))
+    prompt = valid_token_count(
+        value.get("input_tokens" if responses else "prompt_tokens")
+    )
+    completion = valid_token_count(
+        value.get("output_tokens" if responses else "completion_tokens")
+    )
     if previous is not None:
         if prompt is None:
             prompt = previous.prompt_tokens

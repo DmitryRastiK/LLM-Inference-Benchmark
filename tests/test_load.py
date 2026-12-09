@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import replace
 from datetime import UTC
 from pathlib import Path
 from typing import Any, TypeVar
@@ -470,3 +471,90 @@ def test_record_limit_does_not_mark_completed_phase_partial(
     trace = run(run_load(config, complete))
     assert trace.partial_reason is None
     assert len(trace.records) == 1
+
+
+def test_poisson_arrivals_use_seeded_exponential_intervals(
+    profile: Callable[..., BenchConfig],
+) -> None:
+    config = profile(
+        'mode = "open-loop"\narrival = "poisson"\nduration_s = 2\n'
+        "warmup_s = 0\ntarget_rps = 3",
+        seed=17,
+    )
+    trace = run(run_load(config, succeeds))
+    repeated = run(run_load(config, succeeds))
+    records = sorted(trace.records, key=lambda record: record.index)
+    arrivals = [record.scheduled_at for record in records]
+    assert arrivals == [
+        record.scheduled_at
+        for record in sorted(repeated.records, key=lambda record: record.index)
+    ]
+    assert arrivals == pytest.approx(
+        [
+            100.27248236348105,
+            100.2799953045173,
+            100.56650729764225,
+            100.8688959207971,
+            101.50067739439747,
+        ]
+    )
+    assert all(record.status == "ok" for record in records)
+
+
+def test_open_loop_poisson_rejects_excess_slots_before_measurement(
+    profile: Callable[..., BenchConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(load, "MAX_RECORDS_PER_PHASE", 4)
+    config = profile(
+        'mode = "open-loop"\narrival = "poisson"\nduration_s = 1.25\n'
+        "warmup_s = 0.25\ntarget_rps = 3",
+        seed=5,
+    )
+
+    async def complete(prompt: str, deadline: float, started_at: float) -> Attempt:
+        pytest.fail("request sent before both phase sizes were validated")
+
+    with pytest.raises(ConfigError, match="slots"):
+        run(run_load(config, complete))
+
+
+def test_scheduler_passes_per_prompt_output_cap(
+    profile: Callable[..., BenchConfig],
+) -> None:
+    config = profile("duration_s = 1\nwarmup_s = 0\nthink_time_s = 0.3")
+    caps = tuple(range(10, 10 + len(config.workload.prompts)))
+    config = replace(
+        config, workload=replace(config.workload, max_tokens_by_prompt=caps)
+    )
+    observed = []
+
+    async def complete(
+        prompt: str, deadline: float, started_at: float, max_tokens: int | None = None
+    ) -> Attempt:
+        observed.append(max_tokens)
+        return await succeeds(prompt, deadline, started_at)
+
+    trace = run(run_load(config, complete))
+    assert observed == [caps[record.prompt_id] for record in trace.records]
+
+
+def test_close_poisson_arrivals_remain_independent_with_scheduler_jitter(
+    profile: Callable[..., BenchConfig],
+) -> None:
+    config = profile(
+        'mode = "open-loop"\narrival = "poisson"\nduration_s = 0.5\n'
+        "warmup_s = 0\ntarget_rps = 3\nmax_in_flight = 2",
+        seed=17,
+    )
+
+    async def scenario() -> RunTrace:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, ClockLoop)
+        loop.call_later(0.25, loop.advance, 0.04)
+        return await run_load(config, succeeds)
+
+    records = sorted(run(scenario()).records, key=lambda record: record.index)
+    assert [record.status for record in records] == ["ok", "ok"]
+    assert [record.scheduler_lag_s for record in records] == pytest.approx(
+        [0.01751763651895, 0.0100046954827]
+    )

@@ -16,7 +16,7 @@ from llm_bench.metrics import (
     TokenUsage,
     summarize,
 )
-from llm_bench.report import ReportError, write_report
+from llm_bench.report import ReportError, build_charts, read_run, write_report
 from llm_bench.storage import write_run
 
 
@@ -190,7 +190,12 @@ def test_report_single_run_displays_samples_workload_and_null(
     assert "Задержка p95 (N = 499)" not in html
     assert "<td>0</td>" in html  # valid zero-token median
     assert '<span class="missing">—</span>' in html
-    assert "<script" not in html and "<link" not in html
+    assert "Plotly.newPlot" in html
+    assert (
+        "Распределение TTFT" in html
+        and "Пропускная способность от числа клиентов" in html
+    )
+    assert '<script src="https://cdn.plot.ly' not in html
     assert "localhost:8080" not in html
 
 
@@ -206,7 +211,7 @@ def test_report_escapes_metadata(saved_run: Path, tmp_path: Path) -> None:
     write_report([unsafe], output)
     html = output.read_text(encoding="utf-8")
 
-    assert "<script" not in html and "<img" not in html
+    assert value not in html
     assert "&lt;script&gt;alert(&quot;fixture&quot;)" in html
     assert "test&lt;&quot;&amp;&gt;" in html
     assert "onerror=alert(1)&gt;" in html
@@ -327,3 +332,54 @@ def test_report_cli_handles_output_failure(
 ) -> None:
     assert main(["report", str(saved_run), "--output", str(tmp_path)]) == 1
     assert json.loads(capsys.readouterr().err)["event"] == "report_write_failed"
+
+
+def test_plotly_escapes_untrusted_plot_labels(saved_run: Path, tmp_path: Path) -> None:
+    value = "</script><img src=x onerror=alert(1)>"
+    manifest = saved_run / "manifest.json"
+    target = json.loads(manifest.read_text(encoding="utf-8"))["target"]
+    change(manifest, target={**target, "model": value})
+    output = tmp_path / "report.html"
+    write_report([saved_run], output)
+    html = output.read_text(encoding="utf-8")
+    assert "Plotly.newPlot" in html
+    assert value not in html
+
+
+def test_latency_sweep_medians_and_legacy_ttft(saved_run: Path) -> None:
+    runs = []
+    for name, target_rps, duration, p95 in (
+        ("slow", 4, 15, 3),
+        ("fast", 1, 25, 0.1),
+        ("repeat", 4, 15, 5),
+    ):
+        folder = variant(saved_run, name, mode="open-loop")
+        manifest = folder / "manifest.json"
+        load = json.loads(manifest.read_text(encoding="utf-8"))["load"]
+        change(
+            manifest, load={**load, "target_rps": target_rps, "duration_s": duration}
+        )
+        summary = folder / "summary.json"
+        result = json.loads(summary.read_text(encoding="utf-8"))
+        result.pop("tpot_s", None)
+        result["latency_s"]["p95"] = p95
+        summary.write_text(json.dumps(result), encoding="utf-8")
+        (folder / "requests.jsonl").write_text(
+            "\n".join(
+                json.dumps({"phase": phase, "status": status, "ttft_s": ttft})
+                for phase, status, ttft in (
+                    ("warmup", "ok", 42),
+                    ("measurement", "error", 42),
+                    ("measurement", "ok", 0.25),
+                )
+            ),
+            encoding="utf-8",
+        )
+        runs.append(read_run(folder))
+
+    latency, histogram = build_charts(runs)
+    p95_curve = next(trace for trace in latency.data if trace.name.endswith("p95"))
+    assert list(p95_curve.x) == [1, 4]
+    assert list(p95_curve.y) == pytest.approx([0.1, 4])
+    assert [list(point) for point in p95_curve.customdata] == [[1, "25"], [2, "15"]]
+    assert all(max(trace.x) < 1 and sum(trace.y) == 100 for trace in histogram.data)

@@ -27,7 +27,8 @@ from llm_bench.storage import (
     write_run,
 )
 
-ARTIFACTS = {"manifest.json", "requests.jsonl", "summary.json"}
+JSON_ARTIFACTS = {"manifest.json", "requests.jsonl", "summary.json"}
+ARTIFACTS = JSON_ARTIFACTS | {"requests.parquet", "events.out.tfevents"}
 
 
 @pytest.fixture
@@ -123,7 +124,7 @@ def test_local_artifacts_use_safe_json_and_phase_relative_times(
     assert str(UUID(run_dir.name)) == run_dir.name
     assert {file.name for file in run_dir.iterdir()} == ARTIFACTS
     documents = {
-        file.name: file.read_text(encoding="utf-8") for file in run_dir.iterdir()
+        name: (run_dir / name).read_text(encoding="utf-8") for name in JSON_ARTIFACTS
     }
     raw = "\n".join(documents.values())
     assert "тестовый сервер" in raw
@@ -173,16 +174,20 @@ def test_local_artifacts_use_safe_json_and_phase_relative_times(
         "phase": "measurement",
         "request_id": "0",
         "prompt_id": 0,
+        "planned_input_tokens": None,
+        "max_output_tokens": None,
         "scheduled_offset_s": 0.0,
         "started_offset_s": 0.125,
         "first_text_offset_s": 0.25,
         "ended_offset_s": 1.0,
+        "last_text_offset_s": None,
         "status": "ok",
         "error_kind": None,
         "http_status": 200,
         "finish_reason": "stop",
         "latency_s": 0.875,
         "ttft_s": 0.125,
+        "tpot_s": None,
         "usage": {"source": "api", "prompt_tokens": 10**400, "completion_tokens": None},
         "scheduler_lag_s": 0.125,
     }
@@ -217,6 +222,8 @@ def test_workload_hash_uses_ordered_compact_utf8(
     original = workload(prompts)
     assert original == {
         "seed": 17,
+        "dataset": "text",
+        "fingerprint": None,
         "prompt_count": 2,
         "prompts_sha256": hashlib.sha256(
             '["Первый приватный запрос","Second private prompt"]'.encode()
@@ -445,3 +452,56 @@ def test_local_artifacts_survive_tracking_failure(
     else:
         assert raised.value is error
         assert run.info.status == "KILLED"
+
+
+def test_parquet_preserves_rows_and_has_stable_empty_schema(
+    config: BenchConfig, trace: RunTrace
+) -> None:
+    from pyarrow.parquet import read_table
+
+    empty = replace(trace, records=())
+    run_dir = write_run(config, trace, summarize(trace))
+    empty_dir = write_run(config, empty, summarize(empty))
+    table = read_table(run_dir / "requests.parquet")
+    assert table.schema == read_table(empty_dir / "requests.parquet").schema
+    assert table.num_rows == len(trace.records)
+    _, success, dropped, _ = table.to_pylist()
+    assert success["ttft_s"] == 0.125
+    assert success["usage"] == {
+        "source": "api",
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "prompt_tokens_overflow": str(10**400),
+        "completion_tokens_overflow": None,
+    }
+    assert dropped["usage"] is None
+    assert dropped["status"] == "dropped_capacity"
+
+
+def test_tensorboard_and_system_artifacts(config: BenchConfig, trace: RunTrace) -> None:
+    from pyarrow.parquet import read_table
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    from llm_bench.telemetry import SystemSample
+
+    folder = write_run(
+        config,
+        trace,
+        summarize(trace),
+        system=[SystemSample(5000.5, 50.0, 1000, 25.0, 2048)],
+    )
+    assert read_table(folder / "system.parquet").to_pylist() == [
+        {
+            "phase": "measurement",
+            "offset_s": 0.5,
+            "cpu_percent": 50.0,
+            "rss_bytes": 1000,
+            "gpu_percent": 25.0,
+            "gpu_used_bytes": 2048,
+        }
+    ]
+    events = EventAccumulator(str(folder)).Reload()
+    assert events.Scalars("successful_rps")[0].value == 0.5
+    assert events.Scalars("system/measurement/gpu_percent")[0].value == 25.0
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["telemetry"]["sample_count"] == 1

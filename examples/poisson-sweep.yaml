@@ -1,0 +1,27 @@
+target:
+  base_url: http://127.0.0.1:8080/v1
+  model: qwen2.5-0.5b-q4-k-m
+  backend: llama.cpp
+  compute: cpu
+
+load:
+  mode: open-loop
+  arrival: poisson
+  duration_s: 60
+  warmup_s: 5
+  timeout_s: 15
+  max_in_flight: 16
+
+workload:
+  prompts_file: prompts-short.txt
+  seed: 42
+
+generation:
+  max_tokens: 48
+  include_usage: true
+
+storage:
+  publish_mlflow: false
+
+grid:
+  load.target_rps: [0.5, 1, 2, 4, 8, 16, 32]

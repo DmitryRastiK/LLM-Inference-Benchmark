@@ -174,3 +174,60 @@ def test_cli_reports_unreadable_toml_integer(
 
     assert error.value.code == 2
     assert "TOML" in capsys.readouterr().err
+
+
+def test_yaml_sweep_expands_validated_poisson_profiles(settings: Path) -> None:
+    from llm_bench.config import load_sweep
+
+    path = settings.with_suffix(".yaml")
+    path.write_text(
+        """
+target:
+  base_url: http://localhost:8000/v1
+  model: qwen
+  endpoint: responses
+load:
+  mode: open-loop
+  max_in_flight: 16
+workload:
+  prompts_file: prompts.txt
+grid:
+  load.target_rps: [0.5, 1, 2, 4]
+""",
+        encoding="utf-8",
+    )
+    configs = load_sweep(path, {})
+
+    assert [cfg.load.target_rps for cfg in configs] == [0.5, 1, 2, 4]
+    assert all(cfg.load.arrival == "poisson" for cfg in configs)
+    assert all(cfg.target.endpoint == "responses" for cfg in configs)
+    assert configs[0].workload is configs[-1].workload
+    with pytest.raises(ConfigError, match="sweep"):
+        load_config(path, {})
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [
+        "load.target_rps: [1, 'secret-invalid-input']",
+        "target.secret-invalid-input: [1]",
+        "workload.seed: []",
+        "load.target_rps: [true]",
+    ],
+)
+def test_yaml_sweep_rejects_bad_variants_without_echoing_input(
+    settings: Path, grid: str
+) -> None:
+    from llm_bench.config import load_sweep
+
+    path = settings.with_suffix(".yaml")
+    path.write_text(
+        "target:\n  base_url: http://localhost/v1\n  model: qwen\n"
+        "load:\n  mode: open-loop\n  target_rps: 1\n"
+        f"workload:\n  prompts_file: prompts.txt\ngrid:\n  {grid}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as error:
+        load_sweep(path, {})
+
+    assert "secret-invalid-input" not in str(error.value)

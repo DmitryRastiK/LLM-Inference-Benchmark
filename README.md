@@ -1,6 +1,6 @@
 # LLM Inference Benchmark
 
-Python CLI для нагрузочного тестирования inference-серверов через `POST /v1/chat/completions`. Требуются Python 3.12 и `uv`.
+Python CLI для нагрузочного тестирования inference-серверов через OpenAI-совместимые `POST /v1/chat/completions` и `POST /v1/responses`. Требуются Python 3.12 и `uv`.
 
 ## Демонстрация без модели
 
@@ -12,12 +12,13 @@ uv run --locked bench demo
 
 ```mermaid
 flowchart LR
-    CLI["bench run / bench demo"] --> Load["Планировщик и HTTP-клиент"]
+    CLI["bench run / bench sweep / bench demo"] --> Load["Планировщик и HTTP-клиент"]
     Load --> Backend["Inference-сервер или SSE-заглушка"]
     Load --> Summary["События и метрики"]
-    Summary --> Runs["Локальные JSON и JSONL"]
+    Summary --> Runs["JSON, Parquet, TensorBoard"]
     Runs --> MLflow["MLflow Tracking / SQLite"]
     Runs --> Report["bench report / HTML"]
+    Runs --> Dashboard["bench dashboard / Streamlit"]
 ```
 
 HTTP, планирование и замеры выполняются в одном асинхронном процессе. Запись и регистрация начинаются после завершения измерения. Локальные файлы остаются доступны при сбое MLflow.
@@ -41,7 +42,7 @@ uv run --locked pre-commit run --all-files
 
 ## Запуск бенчмарка
 
-Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML и набор промптов. Клиент `client.py` выполняет запросы, `load.py` запускает прогрев и измерение, `metrics.py` рассчитывает сводку, а `storage.py` сохраняет и регистрирует результат.
+Точка входа `bench` находится в `src/llm_bench/cli.py`. `src/llm_bench/config.py` загружает TOML или YAML и набор промптов. Клиент `client.py` выполняет запросы, `load.py` запускает прогрев и измерение, `metrics.py` рассчитывает сводку, а `storage.py` сохраняет и регистрирует результат.
 
 Минимальный файл для проверки конфигурации — `benchmark.toml`.
 
@@ -62,11 +63,11 @@ prompts_file = "prompts.txt"
 uv run --locked bench run --config benchmark.toml
 ```
 
-По умолчанию сохраняются `runs/<UUID>/manifest.json`, `requests.jsonl` и `summary.json`. После записи запуск регистрируется в MLflow с локальной базой `mlflow.db` и копиями артефактов в `mlruns/`. Секция `[storage]` задаёт другой каталог `output_dir` и `tracking_uri`. Стандартный вывод содержит JSON с `run_dir`, `run_id` и `mlflow_run_id`. События прогона записываются в stderr как JSON.
+Каждый прогон сохраняет `manifest.json`, `requests.jsonl`, `requests.parquet`, `summary.json` и события TensorBoard в `runs/<UUID>/`. После записи запуск регистрируется в MLflow с локальной базой `mlflow.db` и копиями артефактов в `mlruns/`. Секция `[storage]` задаёт другой каталог `output_dir` и `tracking_uri`. Стандартный вывод содержит JSON с `run_dir`, `run_id` и `mlflow_run_id`. События прогона записываются в stderr как JSON.
 
 | Код | Результат |
 | --- | --- |
-| `0` | Полный прогон с успешными измерениями зарегистрирован в MLflow. |
+| `0` | Полный прогон с успешными измерениями сохранён локально. При включённой публикации зарегистрирован в MLflow. |
 | `1` | Сбой, достижение лимита записей или отсутствие успешных измерений. При отказе MLflow локальный каталог доступен по `run_dir`. |
 | `2` | Ошибка входных параметров. |
 | `130` | Прогон прерван. Если измерение уже началось, собранные записи сохраняются. |
@@ -79,6 +80,18 @@ uv run --locked pytest -q tests/test_metrics.py tests/test_storage.py tests/test
 
 [Архитектура и настройки](docs/architecture.md) · [План реализации](docs/implementation-plan.md)
 
+## Сетка нагрузок и сырые данные
+
+Команда `bench run` читает TOML и YAML. В YAML для открытого цикла по умолчанию используются пуассоновские поступления. Пример [poisson-sweep.yaml](examples/poisson-sweep.yaml) задаёт сетку от 0,5 до 32 запросов/с для llama.cpp. Запускайте её при работающем сервере на указанном в файле адресе.
+
+```bash
+uv run --locked bench sweep --config examples/poisson-sweep.yaml --p95-limit 2
+uv run --locked bench dashboard runs
+uv run --locked tensorboard --logdir runs
+```
+
+`--p95-limit 2` выбирает наибольший проверенный RPS, при котором p95 полной задержки ниже 2 секунд, есть минимум 20 успешных ответов и отсутствуют ошибки и пропуски. Повторный запуск с другими RPS уточняет границу. Сырые замеры доступны в `requests.parquet`, а при настроенном сборе CPU или GPU — и в `system.parquet`. События TensorBoard записываются рядом с JSON и Parquet. Streamlit читает их из каталогов прогонов. Параметры наборов ShareGPT и synthetic, настройки сбора системных метрик и команды экспериментов приведены в [описании доработок](docs/benchmark-feedback.md).
+
 ## HTML-отчёт
 
 Передайте команде один или несколько каталогов `run_dir` из вывода `bench run`.
@@ -88,7 +101,7 @@ uv run --locked bench report runs/UUID --output report.html
 uv run --locked bench report runs/UUID-1 runs/UUID-2 --output comparison.html
 ```
 
-Откройте HTML в браузере. Он содержит таблицы, графики задержки и пропускной способности, условия прогонов и предупреждения о неполных данных. Отчёт читает локальные `manifest.json` и `summary.json` и работает без подключения к MLflow.
+Откройте HTML в браузере. Он содержит таблицы, графики задержки и пропускной способности, условия прогонов и предупреждения о неполных данных. Отчёт читает локальные `manifest.json` и `summary.json`. Распределение TTFT строится по сырым запросам из Parquet или JSONL. Подключение к MLflow не требуется.
 
 Для просмотра обычных прогонов в MLflow запустите UI из того же рабочего каталога и откройте `http://127.0.0.1:5000`.
 

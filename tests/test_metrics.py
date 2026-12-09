@@ -4,6 +4,7 @@ import pytest
 
 from llm_bench.metrics import (
     Attempt,
+    AttemptStatus,
     DropStatus,
     PartialReason,
     Percentiles,
@@ -318,3 +319,34 @@ def test_very_large_token_counts_keep_exact_median(
         assert summary.generated_tokens_per_s is None
     else:
         assert summary.generated_tokens_per_s == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "last_text", "output_tokens", "expected"),
+    [
+        ("ok", 11.5, 3, 0.25),
+        ("ok", 11.0, 3, None),
+        ("ok", 11.5, 1, None),
+        ("ok", 11.5, None, None),
+        ("ok", None, 3, None),
+        ("timeout", 11.5, 3, None),
+    ],
+)
+def test_tpot_uses_visible_text_window(
+    status: AttemptStatus,
+    last_text: float | None,
+    output_tokens: int | None,
+    expected: float | None,
+) -> None:
+    attempt = Attempt(
+        10.0,
+        15.0,
+        status,
+        first_text_at=11.0,
+        last_text_at=last_text,
+        usage=TokenUsage(13, output_tokens),
+    )
+    assert attempt.tpot_s == expected
+    percentiles = summarize(trace(row(0, attempt))).tpot_s
+    assert percentiles.p50 == expected
+    assert percentiles.n == (0 if expected is None else 1)

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -517,3 +518,127 @@ def test_cancel_during_close_finishes_cleanup(
             assert body.closed
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_responses_completion(config: Callable[..., BenchConfig], stream: bool) -> None:
+    scenario = config(stream=stream, include_usage=True)
+    scenario = replace(scenario, target=replace(scenario.target, endpoint="responses"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/proxy/v1/responses"
+        assert json.loads(request.content) == {
+            "model": "test-model",
+            "input": PROMPT,
+            "stream": stream,
+            "max_output_tokens": 15,
+            "temperature": 0.25,
+            "store": False,
+        }
+        terminal = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"input_tokens": 3, "output_tokens": 15},
+        }
+        if not stream:
+            return httpx.Response(200, json=terminal)
+        payload = {"type": "response.incomplete", "response": terminal}
+        return sse(
+            [
+                b'data: {"type":"response.created","response":{"status":"in_progress"}}\n\n',
+                b'data: {"type":"response.output_text.delta","delta":"first"}\n\n',
+                b"data: " + json.dumps(payload).encode() + b"\n\n",
+            ]
+        )
+
+    async def run_responses() -> Attempt:
+        async with ChatClient(
+            scenario, transport=httpx.MockTransport(handler)
+        ) as client:
+            start = asyncio.get_running_loop().time()
+            return await client.complete(PROMPT, start + 1, start, 15)
+
+    attempt = asyncio.run(run_responses())
+    assert attempt.status == "ok"
+    assert attempt.finish_reason == "length"
+    assert attempt.usage == TokenUsage(prompt_tokens=3, completion_tokens=15)
+    assert (attempt.ttft_s is not None) is stream
+    assert attempt.tpot_s is None
+
+
+def test_fastapi_stream_times(config: Callable[..., BenchConfig]) -> None:
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from starlette.types import Message
+
+    app = FastAPI()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield ROLE
+        await asyncio.sleep(0.06)
+        yield TEXT
+        await asyncio.sleep(0.04)
+        yield TEXT
+        await asyncio.sleep(0.03)
+        yield FINISH
+        yield b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n'
+        yield DONE
+
+    @app.post("/proxy/v1/chat/completions")
+    async def endpoint() -> StreamingResponse:
+        return StreamingResponse(chunks(), media_type="text/event-stream")
+
+    async def run_mock() -> Attempt:
+        async with asyncio.TaskGroup() as server:
+
+            async def handle(request: httpx.Request) -> httpx.Response:
+                messages: asyncio.Queue[Message] = asyncio.Queue()
+
+                async def receive() -> Message:
+                    return {"type": "http.request", "body": request.content}
+
+                async def send(message: Message) -> None:
+                    messages.put_nowait(message)
+
+                async def body() -> AsyncIterator[bytes]:
+                    # ASGITransport buffers the response, so relay each ASGI chunk as sent.
+                    while (message := await messages.get())[
+                        "type"
+                    ] == "http.response.body":
+                        if message["body"]:
+                            yield message["body"]
+                        if not message.get("more_body"):
+                            break
+
+                server.create_task(
+                    app(
+                        {
+                            "type": "http",
+                            "asgi": {"spec_version": "2.4"},
+                            "method": request.method,
+                            "path": request.url.path,
+                            "query_string": request.url.query,
+                            "headers": request.headers.raw,
+                        },
+                        receive,
+                        send,
+                    )
+                )
+                start = await messages.get()
+                assert start["type"] == "http.response.start"
+                return httpx.Response(
+                    start["status"], headers=start["headers"], stream=Body(body())
+                )
+
+            async with ChatClient(
+                config(include_usage=True), transport=httpx.MockTransport(handle)
+            ) as client:
+                now = asyncio.get_running_loop().time()
+                return await client.complete(PROMPT, now + 2, now)
+
+    attempt = asyncio.run(run_mock())
+    assert attempt.status == "ok"
+    assert attempt.ttft_s is not None and attempt.ttft_s >= 0.06
+    assert attempt.tpot_s is not None and attempt.tpot_s >= 0.03
+    assert attempt.latency_s is not None
+    assert attempt.latency_s - attempt.ttft_s - attempt.tpot_s >= 0.02
