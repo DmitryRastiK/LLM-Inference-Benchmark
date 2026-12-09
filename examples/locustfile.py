@@ -7,7 +7,7 @@ from itertools import count
 from pathlib import Path
 
 import httpx
-from gevent import Timeout
+from gevent import Timeout, get_hub
 from httpx_sse import EventSource, SSEError
 from locust import User, events, task
 
@@ -36,6 +36,8 @@ def load_profile(environment, **_):
     if environment.host and environment.host.rstrip("/") != config.target.base_url:
         raise SystemExit("Set target.base_url or BENCH_BASE_URL to select the endpoint")
     CompletionUser.config = config
+    # Synchronous dataset loading can leave gevent's cached timer behind.
+    get_hub().loop.update_now()
 
 
 class CompletionUser(User):

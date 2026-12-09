@@ -185,26 +185,33 @@ class Series:
             previous["telemetry"].pop("server_pid", None)
             if previous != document:
                 raise RuntimeError(f"Profile {name} has changed. Use a new --output.")
-            return
-        telemetry["server_pid"] = pid
-        profile.write_text(yaml.safe_dump(document, sort_keys=False))
-        config = load_config(profile, {})
-        print(f"Starting {name}", flush=True)
-        saved = run_benchmark(config)
-        row = {
-            "profile": name,
-            "run_id": saved.run_id,
-            "exit_code": saved.exit_code,
-            "run_dir": str(saved.run_dir),
-        }
-        with self.index.open("a") as out:
-            out.write(json.dumps(row) + "\n")
-        print(json.dumps(row), flush=True)
-        if saved.exit_code == 130:
-            raise KeyboardInterrupt
-        if saved.exit_code:
-            self.failed.append(name)
-        if locust and self.args.locust:
+        else:
+            telemetry["server_pid"] = pid
+            profile.write_text(yaml.safe_dump(document, sort_keys=False))
+            config = load_config(profile, {})
+            print(f"Starting {name}", flush=True)
+            saved = run_benchmark(config)
+            row = {
+                "profile": name,
+                "run_id": saved.run_id,
+                "exit_code": saved.exit_code,
+                "run_dir": str(saved.run_dir),
+            }
+            with self.index.open("a") as out:
+                out.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+            if saved.exit_code == 130:
+                raise KeyboardInterrupt
+            if saved.exit_code:
+                self.failed.append(name)
+                return
+        locust_csv = self.output / "locust_stats.csv"
+        locust_done = self.output / ".locust-complete"
+        if (
+            locust
+            and self.args.locust
+            and not (locust_done.is_file() and locust_csv.is_file())
+        ):
             env = os.environ.copy()
             for key in ("BENCH_BASE_URL", "BENCH_MODEL", "BENCH_API_KEY"):
                 env.pop(key, None)
@@ -236,6 +243,7 @@ class Series:
                     stderr=subprocess.STDOUT,
                     check=True,
                 )
+            locust_done.touch()
 
     def cpu(self) -> None:
         root = self.store / "runtimes"
@@ -248,7 +256,11 @@ class Series:
                     base_name = f"qwen2.5-{size}-{key.replace('_', '-')}"
                     for threads, batch in CPU_SETTINGS:
                         stem = f"{backend}-{base_name}-t{threads}-b{batch}"
-                        port = self.args.port
+                        port = (
+                            self.args.port
+                            if backend == "llama.cpp"
+                            else self.args.port + 2
+                        )
                         url = f"http://127.0.0.1:{port}"
                         env = {
                             "CUDA_VISIBLE_DEVICES": "-1",
@@ -259,6 +271,7 @@ class Series:
                             "OLLAMA_MAX_LOADED_MODELS": "1",
                             "OLLAMA_VULKAN": "false",
                             "OLLAMA_NO_CLOUD": "1",
+                            "OLLAMA_NOPRUNE": "1",
                         }
                         if backend == "llama.cpp":
                             command = [
@@ -362,112 +375,120 @@ class Series:
                                         locust=True,
                                     )
 
-    def gpu(self) -> None:
+    def gpu(self, *, responses_only: bool = False) -> None:
         root = self.store / "runtimes"
         vllm = self.args.vllm or root / "vllm-0.10.2/bin/vllm"
         gpu = subprocess.check_output(
             ["nvidia-smi", "--id=0", "--query-gpu=name", "--format=csv,noheader"],
             text=True,
         ).strip()
-        for quant, (folder, revision) in GPU_MODELS.items():
+        models = {"FP16": GPU_MODELS["FP16"]} if responses_only else GPU_MODELS
+        for quant, (folder, revision) in models.items():
             weights = self.store / "models" / folder
             if not (weights / "model.safetensors").is_file():
                 raise FileNotFoundError(weights / "model.safetensors")
-            for seqs in (8, 64):
-                for prefix in (False, True):
-                    stem = f"vllm-{quant.lower()}-seq{seqs}-cache{int(prefix)}"
-                    port = self.args.port
-                    url = f"http://127.0.0.1:{port}"
-                    env = {
-                        "CUDA_VISIBLE_DEVICES": "0",
-                        "HF_HUB_OFFLINE": "1",
-                        "VLLM_NO_USAGE_STATS": "1",
-                        "VLLM_USE_V1": self.args.vllm_engine,
-                        "VLLM_CONFIG_ROOT": str(self.output / "vllm-cache"),
+            for seqs, prefix in (
+                ((64, True),)
+                if responses_only
+                else ((8, False), (8, True), (64, False), (64, True))
+            ):
+                stem = f"vllm-{quant.lower()}-seq{seqs}-cache{int(prefix)}"
+                port = self.args.port
+                url = f"http://127.0.0.1:{port}"
+                env = {
+                    "CUDA_VISIBLE_DEVICES": "0",
+                    "HF_HUB_OFFLINE": "1",
+                    "VLLM_NO_USAGE_STATS": "1",
+                    "VLLM_USE_V1": self.args.vllm_engine,
+                    "VLLM_CONFIG_ROOT": str(self.output / "vllm-cache"),
+                }
+                model = f"qwen2.5-1.5b-{quant.lower()}"
+                command = [
+                    str(vllm),
+                    "serve",
+                    str(weights),
+                    "--served-model-name",
+                    model,
+                    "--dtype",
+                    "half",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--max-model-len",
+                    "1024",
+                    "--max-num-seqs",
+                    str(seqs),
+                    "--enforce-eager",
+                    "--gpu-memory-utilization",
+                    "0.7",
+                    "--enable-prefix-caching"
+                    if prefix
+                    else "--no-enable-prefix-caching",
+                ]
+                if quant == "AWQ":
+                    command.extend(["--quantization", "awq"])
+                log_name = f"{stem}-responses" if responses_only else stem
+                with serve(
+                    command, env, self.logs / f"{log_name}.log", url, "/health"
+                ) as pid:
+                    prewarm(url, model)
+                    target = {
+                        "backend": "vllm",
+                        "backend_version": self.args.vllm_version,
+                        "model": model,
+                        "base_url": url + "/v1",
+                        "compute": "gpu",
+                        "model_revision": revision,
+                        "server_hardware": f"{gpu}; {self.cpu_name}",
+                        "server_os": self.os,
+                        "model_format": "safetensors",
+                        "quantization": quant,
+                        "network": "loopback",
+                        "runtime_settings": f"max_num_seqs={seqs}, prefix_caching={str(prefix).lower()}, engine=V{self.args.vllm_engine}, context=1024, eager=true",
                     }
-                    model = f"qwen2.5-1.5b-{quant.lower()}"
-                    command = [
-                        str(vllm),
-                        "serve",
-                        str(weights),
-                        "--served-model-name",
-                        model,
-                        "--dtype",
-                        "half",
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        str(port),
-                        "--max-model-len",
-                        "1024",
-                        "--max-num-seqs",
-                        str(seqs),
-                        "--enforce-eager",
-                        "--gpu-memory-utilization",
-                        "0.7",
-                        "--enable-prefix-caching"
-                        if prefix
-                        else "--no-enable-prefix-caching",
-                    ]
-                    if quant == "AWQ":
-                        command.extend(["--quantization", "awq"])
-                    with serve(
-                        command, env, self.logs / f"{stem}.log", url, "/health"
-                    ) as pid:
-                        prewarm(url, model)
-                        target = {
-                            "backend": "vllm",
-                            "backend_version": self.args.vllm_version,
-                            "model": model,
-                            "base_url": url + "/v1",
-                            "compute": "gpu",
-                            "model_revision": revision,
-                            "server_hardware": f"{gpu}; {self.cpu_name}",
-                            "server_os": self.os,
-                            "model_format": "safetensors",
-                            "quantization": quant,
-                            "network": "loopback",
-                            "runtime_settings": f"max_num_seqs={seqs}, prefix_caching={str(prefix).lower()}, engine=V{self.args.vllm_engine}, context=1024, eager=true",
-                        }
-                        for clients in GPU_CLIENTS:
+                    if responses_only:
+                        self.measure(
+                            f"{stem}-responses-c4",
+                            {**target, "endpoint": "responses"},
+                            pid,
+                            clients=4,
+                            common_prefix=64,
+                        )
+                        return
+                    for clients in GPU_CLIENTS:
+                        self.measure(
+                            f"{stem}-c{clients}",
+                            target,
+                            pid,
+                            clients=clients,
+                            common_prefix=64,
+                        )
+                    if (seqs, prefix) == (64, True):
+                        for rps in (0.5, 1, 2, 4, 8, 16, 32, 64, 128):
                             self.measure(
-                                f"{stem}-c{clients}",
+                                f"{stem}-rps{rps}",
                                 target,
                                 pid,
-                                clients=clients,
+                                rps=rps,
                                 common_prefix=64,
                             )
-                        if (seqs, prefix) == (64, True):
-                            for rps in (0.5, 1, 2, 4, 8, 16, 32, 64, 128):
-                                self.measure(
-                                    f"{stem}-rps{rps}",
-                                    target,
-                                    pid,
-                                    rps=rps,
-                                    common_prefix=64,
-                                )
-                            self.measure(
-                                f"{stem}-sharegpt-c8",
-                                target,
-                                pid,
-                                clients=8,
-                                sharegpt=True,
-                            )
-                            if quant == "FP16" and self.args.responses:
-                                self.measure(
-                                    f"{stem}-responses-c4",
-                                    {**target, "endpoint": "responses"},
-                                    pid,
-                                    clients=4,
-                                    common_prefix=64,
-                                )
+                        self.measure(
+                            f"{stem}-sharegpt-c8",
+                            target,
+                            pid,
+                            clients=8,
+                            sharegpt=True,
+                        )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--suite", choices=["cpu", "gpu", "all"], default="all")
+    parser.add_argument(
+        "--suite", choices=["cpu", "gpu", "responses", "all"], default="all"
+    )
     parser.add_argument("--duration", type=int, default=15)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--port", type=int, default=18080)
@@ -475,16 +496,19 @@ def main() -> int:
     parser.add_argument("--vllm", type=Path)
     parser.add_argument("--vllm-version", default="0.10.2")
     parser.add_argument("--vllm-engine", choices=["0", "1"], default="0")
-    parser.add_argument("--responses", action="store_true")
     args = parser.parse_args()
     if args.duration <= 0 or args.warmup < 0:
         parser.error("--duration must be positive and --warmup nonnegative")
+    if not 1 <= args.port <= 65533:
+        parser.error("--port must be between 1 and 65533")
+    if args.suite == "responses" and args.vllm_engine != "1":
+        parser.error("--suite responses requires --vllm-engine 1 with vLLM 0.10.2")
     series = Series(args)
     try:
         if args.suite in {"all", "cpu"}:
             series.cpu()
-        if args.suite in {"all", "gpu"}:
-            series.gpu()
+        if args.suite in {"all", "gpu", "responses"}:
+            series.gpu(responses_only=args.suite == "responses")
     finally:
         runs = sorted((series.output / "runs").glob("*/summary.json"))
         if runs:

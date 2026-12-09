@@ -117,11 +117,11 @@ uv run --locked mlflow server --backend-store-uri sqlite:///mlflow.db --host 127
 docker run --rm dmitrytorov/llm-inference-benchmark:latest demo
 ```
 
-Для локальной сборки и проверки справки выполните команды ниже.
+Для запуска текущей версии с Parquet, TensorBoard и Streamlit соберите образ из исходников этой ветки.
 
 ```sh
 docker build -t llm-inference-benchmark:local .
-docker run --rm llm-inference-benchmark:local --help
+docker run --rm llm-inference-benchmark:local demo
 ```
 
 В образ входят Python 3.12 и зависимости из `uv.lock`. Inference-сервер запускается отдельно. SQLite используется внутри процесса CLI. Чтобы сохранить `runs/`, `mlflow.db` и `mlruns/` при настройках по умолчанию, подключите каталог или том к рабочему каталогу `/home/bench` и дайте пользователю контейнера с UID 10001 право записи. Сценарий GitHub Actions проверяет проект, запускает демонстрацию и собирает образ. Модель в CI не требуется. [Конфигурация CI](.github/workflows/ci.yml)
