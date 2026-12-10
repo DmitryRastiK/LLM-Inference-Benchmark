@@ -575,8 +575,6 @@ uv run --locked mlflow server \
 
 </details>
 
-В архиве сохранены исходные данные и команды воспроизведения. [Полный HTML-отчёт](https://github.com/DmitryRastiK/LLM-Inference-Benchmark/blob/b7b099b54777f5a437b4ad49269089401083b79c/experiments/gpu-server-2-2026-12-06/report.html) · [Данные и воспроизведение](https://github.com/DmitryRastiK/LLM-Inference-Benchmark/tree/b7b099b54777f5a437b4ad49269089401083b79c/experiments/gpu-server-2-2026-12-06)
-
 ## Удалённый GPU
 
 Профиль [vLLM FP16](examples/vllm-qwen2.5-1.5b-fp16.toml) подготовлен для Qwen2.5-1.5B-Instruct в Safetensors. Вариант для проверки на T4 16 ГБ — Linux, Python 3.12, vLLM 0.10.2 с CUDA 12.8 и совместимым драйвером NVIDIA. `--dtype half` загружает модель в FP16. На GPU-хосте с этим окружением запустите сервер.
